@@ -1,0 +1,6 @@
+package com.example.shizuku;
+
+interface INashShizukuService {
+    void destroy() = 16777114;
+    String executeCommand(String command) = 1;
+}

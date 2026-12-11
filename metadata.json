@@ -1,0 +1,8 @@
+{
+  "name": "Remix NASH DEV",
+  "description": "Smart Game Mode, Vivo \u0026 Samsung 60-90Hz Optimizer, Shizuku IPC, Real-time FPS \u0026 Thermal HUD, X/Y Sensitivity, GFX Blur \u0026 Zero-Lag 60-90fps Screen Recorder",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
