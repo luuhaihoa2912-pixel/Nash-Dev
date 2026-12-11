@@ -394,6 +394,54 @@ class ShizukuBridge(private val context: Context) {
         anyOk
     }
 
+    suspend fun applyTouchPointerTuning(
+        edition: FreeFireEdition,
+        pointerSpeed: Int,
+        touchBoost: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val service = ensureUserServiceBound() ?: return@withContext false
+        val clamped = pointerSpeed.coerceIn(-7, 7)
+        val cmds = buildList {
+            add("settings put system pointer_speed $clamped")
+            if (touchBoost) {
+                add("settings put secure long_press_timeout 250")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add("cmd game mode performance ${edition.packageName}")
+            }
+        }
+        var ok = false
+        for (cmd in cmds) {
+            val res = runCatching { service.executeCommand(cmd) }.getOrDefault("")
+            if (!res.startsWith("ERR") && !res.startsWith("EXC")) ok = true
+        }
+        _state.update {
+            it.copy(lastCommandLog = "XY Pointer=$clamped (${edition.shortCode}) ${if (ok) "OK" else "FALLBACK"}")
+        }
+        ok
+    }
+
+    suspend fun applyGfxDownscale(
+        edition: FreeFireEdition,
+        blurLevel: Float,
+        renderScale: Float
+    ): Boolean = withContext(Dispatchers.IO) {
+        val service = ensureUserServiceBound() ?: return@withContext false
+        val effectiveScale = (renderScale - blurLevel * 0.20f).coerceIn(0.55f, 1.00f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val formatted = String.format(Locale.US, "%.2f", effectiveScale)
+            val res = executeCommand("cmd game set --mode 2 --downscale $formatted ${edition.packageName}")
+            return@withContext !res.startsWith("ERR") && !res.startsWith("EXC")
+        }
+        false
+    }
+
+    suspend fun tapScreen(x: Int, y: Int): Boolean = withContext(Dispatchers.IO) {
+        val service = userService ?: return@withContext false
+        val res = runCatching { service.executeCommand("input tap $x $y") }.getOrDefault("")
+        !res.startsWith("ERR") && !res.startsWith("EXC")
+    }
+
     suspend fun runDeepBoost(): Boolean = withContext(Dispatchers.IO) {
         val service = ensureUserServiceBound() ?: return@withContext false
         val res = executeCommand("am kill-all")

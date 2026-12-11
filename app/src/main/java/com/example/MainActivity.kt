@@ -33,6 +33,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -63,7 +66,9 @@ import com.example.ui.components.NashCrestIcon
 import com.example.ui.components.SoundWaveIcon
 import com.example.ui.components.TacticalBadge
 import com.example.ui.components.ZeroLagCamIcon
+import com.example.ui.screens.AdminScreen
 import com.example.ui.screens.AimControlScreen
+import com.example.ui.screens.GameLaunchIntroOverlay
 import com.example.ui.screens.GameSpaceScreen
 import com.example.ui.screens.LabRecorderScreen
 import com.example.ui.theme.CrimsonOverdrive
@@ -108,6 +113,9 @@ fun NashDevAppRoot(
     val recorderState by viewModel.recorderState.collectAsStateWithLifecycle()
     val recordedClips by viewModel.recordedClips.collectAsStateWithLifecycle()
     val actionBanner by viewModel.actionBanner.collectAsStateWithLifecycle()
+    val accessibilityConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
+    val triggerSpamming by viewModel.triggerSpamming.collectAsStateWithLifecycle()
+    val showLaunchIntro by viewModel.showLaunchIntro.collectAsStateWithLifecycle()
 
     // Auto-refresh Shizuku IPC & Free Fire install status whenever returning from Settings / Shizuku app
     DisposableEffect(lifecycleOwner) {
@@ -172,7 +180,11 @@ fun NashDevAppRoot(
         }
     }
 
-    BackHandler(enabled = activeTab != 0) {
+    BackHandler(enabled = showLaunchIntro) {
+        viewModel.cancelLaunchIntro()
+    }
+
+    BackHandler(enabled = !showLaunchIntro && activeTab != 0) {
         viewModel.selectTab(0)
     }
 
@@ -223,7 +235,7 @@ fun NashDevAppRoot(
                             onSelectEdition = { viewModel.selectEdition(it) },
                             onLaunchFreeFire = {
                                 ensureNotificationPermissionIfNeeded()
-                                viewModel.launchFreeFire {
+                                viewModel.requestLaunchFreeFire {
                                     overlayPermLauncher.launch(viewModel.buildOverlayPermissionIntent())
                                 }
                             },
@@ -248,10 +260,10 @@ fun NashDevAppRoot(
 
                         1 -> AimControlScreen(
                             profile = profile,
-                            onToggleCrosshair = { viewModel.setCrosshairEnabled(it) },
-                            onSelectCrosshairStyle = { viewModel.setCrosshairStyle(it) },
-                            onSelectCrosshairColor = { viewModel.setCrosshairColor(it) },
-                            onChangeCrosshairSize = { viewModel.setCrosshairSize(it) },
+                            accessibilityConnected = accessibilityConnected,
+                            triggerSpamming = triggerSpamming,
+                            onScanXyHardware = { viewModel.scanXyHardware() },
+                            onApplyXyToSystem = { viewModel.applyXyToSystem() },
                             onChangeSensX = { viewModel.setSensitivityX(it) },
                             onChangeSensY = { viewModel.setSensitivityY(it) },
                             onSelectCurve = { viewModel.setTouchCurve(it) },
@@ -259,10 +271,24 @@ fun NashDevAppRoot(
                             onApplyTouchPreset = { x, y, curve, label ->
                                 viewModel.applyTouchPreset(x, y, curve, label)
                             },
-                            onSelectRenderScale = { viewModel.setRenderScale(it) }
+                            onToggleTrigger = { viewModel.setTriggerEnabled(it) },
+                            onChangeTriggerCps = { viewModel.setTriggerCps(it) },
+                            onToggleTriggerSpam = { viewModel.toggleTriggerSpam() },
+                            onToggleKeyMode = { viewModel.setKeyModeEnabled(it) },
+                            onSelectKeyBinding = { viewModel.setKeyBinding(it) },
+                            onOpenAccessibilitySettings = {
+                                runCatching { context.startActivity(viewModel.buildAccessibilityIntent()) }
+                            },
+                            onChangeGfxBlurLevel = { viewModel.setGfxBlurLevel(it) },
+                            onApplyGfxBlur = { viewModel.applyGfxToGame() },
+                            onSelectRenderScale = { viewModel.setRenderScale(it) },
+                            onToggleCrosshair = { viewModel.setCrosshairEnabled(it) },
+                            onSelectCrosshairStyle = { viewModel.setCrosshairStyle(it) },
+                            onSelectCrosshairColor = { viewModel.setCrosshairColor(it) },
+                            onChangeCrosshairSize = { viewModel.setCrosshairSize(it) }
                         )
 
-                        else -> LabRecorderScreen(
+                        2 -> LabRecorderScreen(
                             telemetry = telemetry,
                             profile = profile,
                             recorderState = recorderState,
@@ -291,6 +317,13 @@ fun NashDevAppRoot(
                                 screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
                             },
                             onStopRecordingClick = { viewModel.stopMediaProjectionRecording() }
+                        )
+
+                        else -> AdminScreen(
+                            profile = profile,
+                            shizukuState = shizukuState,
+                            accessibilityConnected = accessibilityConnected,
+                            onCopySuccess = { msg -> viewModel.showInfoBanner(msg) }
                         )
                     }
 
@@ -329,6 +362,19 @@ fun NashDevAppRoot(
                     }
                 }
             }
+        }
+
+        AnimatedVisibility(
+            visible = showLaunchIntro,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            GameLaunchIntroOverlay(
+                profile = profile,
+                shizukuState = shizukuState,
+                onIntroComplete = { viewModel.completeLaunchFreeFire() },
+                onCancel = { viewModel.cancelLaunchIntro() }
+            )
         }
     }
 }
@@ -404,7 +450,8 @@ private fun NashTacticalBottomBar(
     val tabs = listOf(
         Triple(0, stringResource(id = R.string.tab_space), "tab_space"),
         Triple(1, stringResource(id = R.string.tab_aim), "tab_aim"),
-        Triple(2, stringResource(id = R.string.tab_lab), "tab_lab")
+        Triple(2, stringResource(id = R.string.tab_lab), "tab_lab"),
+        Triple(3, stringResource(id = R.string.tab_admin), "tab_admin")
     )
 
     Row(
@@ -413,8 +460,8 @@ private fun NashTacticalBottomBar(
             .background(TacticalGunmetal)
             .border(width = 1.dp, color = TacticalGridLine)
             .navigationBarsPadding()
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         tabs.forEach { (index, label, tag) ->
@@ -433,20 +480,26 @@ private fun NashTacticalBottomBar(
                     .border(1.dp, if (selected) accent else TacticalGridLine, ButtonCutShape)
                     .clickable { onSelectTab(index) }
                     .testTag(tag)
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
                 when (index) {
-                    0 -> FpsGaugeIcon(tint = accent, size = 18.dp)
-                    1 -> CrosshairXYIcon(tint = accent, size = 18.dp)
-                    else -> ZeroLagCamIcon(
+                    0 -> FpsGaugeIcon(tint = accent, size = 16.dp)
+                    1 -> CrosshairXYIcon(tint = accent, size = 16.dp)
+                    2 -> ZeroLagCamIcon(
                         tint = accent,
                         recDotColor = if (isRecording) CrimsonOverdrive else ThermalAmber,
-                        size = 18.dp
+                        size = 16.dp
+                    )
+                    else -> Icon(
+                        imageVector = Icons.Rounded.AdminPanelSettings,
+                        contentDescription = label,
+                        tint = accent,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelSmall,

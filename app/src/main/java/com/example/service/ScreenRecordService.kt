@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.MediaCodecInfo
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -19,9 +20,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -103,6 +106,8 @@ class ScreenRecordService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var encoderThread: HandlerThread? = null
+    private var encoderHandler: Handler? = null
     private var timerJob: Job? = null
     private var mediaProjection: MediaProjection? = null
     private var mediaRecorder: MediaRecorder? = null
@@ -112,7 +117,7 @@ class ScreenRecordService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            stopAndRelease()
+            encoderHandler?.post { stopAndRelease() } ?: stopAndRelease()
         }
     }
 
@@ -121,11 +126,15 @@ class ScreenRecordService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        encoderThread = HandlerThread("NashRecEncoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+            start()
+            encoderHandler = Handler(looper)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopAndRelease()
+            encoderHandler?.post { stopAndRelease() } ?: stopAndRelease()
             return START_NOT_STICKY
         }
 
@@ -156,7 +165,9 @@ class ScreenRecordService : Service() {
                 val width = intent.getIntExtra(EXTRA_WIDTH, 1920)
                 val height = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 val mic = intent.getBooleanExtra(EXTRA_MIC_AUDIO, false)
-                beginCapture(resultCode, resultData, fps, bitrateMbps, width, height, mic)
+                encoderHandler?.post {
+                    beginCapture(resultCode, resultData, fps, bitrateMbps, width, height, mic)
+                }
             } else {
                 stopSelf()
             }
@@ -186,20 +197,17 @@ class ScreenRecordService : Service() {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(
-                        MediaStore.Video.Media.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_MOVIES}/NASH_DEV"
-                    )
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/NASH_DEV")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
             }
 
             val resolver = contentResolver
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("Không thể tạo file video trong MediaStore")
+                ?: throw IllegalStateException("Không tạo được file MP4")
             outputUri = uri
             val pfd = resolver.openFileDescriptor(uri, "rw")
-                ?: throw IllegalStateException("Không thể mở descriptor ghi video")
+                ?: throw IllegalStateException("Không mở được bộ ghi")
             outputPfd = pfd
 
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -209,11 +217,13 @@ class ScreenRecordService : Service() {
                 MediaRecorder()
             }
 
-            // Align orientation dimensions cleanly to current display aspect
+            // Align to 16px macroblock boundary for zero-copy hardware H.264 DMA encoding
             val metrics = resources.displayMetrics
             val isPortrait = metrics.heightPixels >= metrics.widthPixels
-            val recW = if (isPortrait) minOf(width, height) else maxOf(width, height)
-            val recH = if (isPortrait) maxOf(width, height) else minOf(width, height)
+            val rawW = if (isPortrait) minOf(width, height) else maxOf(width, height)
+            val rawH = if (isPortrait) maxOf(width, height) else minOf(width, height)
+            val recW = ((rawW / 16) * 16).coerceAtLeast(480)
+            val recH = ((rawH / 16) * 16).coerceAtLeast(480)
 
             recorder.apply {
                 if (micAudio) {
@@ -224,6 +234,14 @@ class ScreenRecordService : Service() {
                 setOutputFile(pfd.fileDescriptor)
                 setVideoSize(recW, recH)
                 setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching {
+                        setVideoEncodingProfileLevel(
+                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel41
+                        )
+                    }
+                }
                 if (micAudio) {
                     setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                     setAudioEncodingBitRate(128_000)
@@ -231,6 +249,7 @@ class ScreenRecordService : Service() {
                 }
                 setVideoEncodingBitRate(bitrateMbps * 1_000_000)
                 setVideoFrameRate(fps)
+                setCaptureRate(fps.toDouble())
                 prepare()
             }
             mediaRecorder = recorder
@@ -243,7 +262,7 @@ class ScreenRecordService : Service() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 recorder.surface,
                 null,
-                null
+                encoderHandler
             )
 
             recorder.start()
@@ -253,7 +272,7 @@ class ScreenRecordService : Service() {
                     isRecording = true,
                     elapsedSeconds = 0,
                     activeFps = fps,
-                    statusMessage = "Đang ghi ${recW}x${recH} @ ${fps}FPS (${bitrateMbps} Mbps)"
+                    statusMessage = "REC ${recW}x${recH} • ${fps}FPS"
                 )
             }
 
@@ -271,7 +290,7 @@ class ScreenRecordService : Service() {
                 it.copy(
                     isRecording = false,
                     elapsedSeconds = 0,
-                    statusMessage = "Lỗi quay màn hình: ${err.message ?: "Không xác định"}"
+                    statusMessage = "Lỗi quay: ${err.message ?: "Unknown"}"
                 )
             }
             stopAndRelease()
@@ -312,7 +331,7 @@ class ScreenRecordService : Service() {
         ScreenRecorderBus.update {
             it.copy(
                 isRecording = false,
-                statusMessage = "Đã lưu video vào Movies/NASH_DEV"
+                statusMessage = "Đã lưu Movies/NASH_DEV"
             )
         }
         stopSelf()
@@ -322,6 +341,9 @@ class ScreenRecordService : Service() {
         if (mediaRecorder != null || mediaProjection != null) {
             stopAndRelease()
         }
+        encoderThread?.quitSafely()
+        encoderThread = null
+        encoderHandler = null
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -355,7 +377,7 @@ class ScreenRecordService : Service() {
             .setContentText(getString(R.string.rec_notification_text))
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openIntent)
-            .addAction(0, "Dừng Quay", stopIntent)
+            .addAction(0, "Dừng", stopIntent)
             .setOngoing(true)
             .build()
     }

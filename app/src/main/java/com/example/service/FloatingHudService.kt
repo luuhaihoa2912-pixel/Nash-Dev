@@ -10,11 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -32,8 +32,8 @@ import com.example.engine.NashAppContainer
 import com.example.engine.NashNativeEngine
 import com.example.engine.SoundFxEngine
 import com.example.engine.TelemetryBus
-import com.example.model.CrosshairColorPreset
-import com.example.model.CrosshairStyle
+import com.example.engine.TouchScannerEngine
+import com.example.model.KeyTriggerBinding
 import com.example.model.RefreshRateMode
 import com.example.model.ThermalStatusLevel
 import com.example.model.TouchCurveType
@@ -47,7 +47,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
@@ -88,49 +87,59 @@ class FloatingHudService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var syncJob: Job? = null
-    private var timerJob: Job? = null
 
+    private lateinit var kit: OverlayUiKit
     private var windowManager: WindowManager? = null
     private var rootFrame: FrameLayout? = null
     private var rootParams: WindowManager.LayoutParams? = null
     private var collapsedPill: LinearLayout? = null
     private var expandedPanel: LinearLayout? = null
 
-    // Crosshair separate non-touchable centered window
+    // Separate overlay windows
     private var crosshairView: CrosshairOverlayView? = null
-    private var crosshairParams: WindowManager.LayoutParams? = null
+    private var targetPinView: TextView? = null
+    private var targetPinParams: WindowManager.LayoutParams? = null
+    private var floatingKeyView: TextView? = null
+    private var floatingKeyParams: WindowManager.LayoutParams? = null
 
     // Pill views
     private var pillFpsView: TextView? = null
     private var pillTempView: TextView? = null
     private var pillPingView: TextView? = null
 
-    // Expanded panel views
+    // Square card refs (2 rows x 4 square cards)
     private var panelStatsView: TextView? = null
     private var panelStatusView: TextView? = null
-    private var modeChips: Map<RefreshRateMode, TextView> = emptyMap()
-    private var boostTile: TextView? = null
-    private var crosshairTile: TextView? = null
-    private var dndTile: TextView? = null
-    private var recTile: TextView? = null
-    private var pingTile: TextView? = null
-    private var antiLagTile: TextView? = null
-    private var crosshairConfigRow: LinearLayout? = null
-    private var styleChip: TextView? = null
-    private var colorChip: TextView? = null
-    private var sizeChip: TextView? = null
-    private var timerTextView: TextView? = null
-    private var timerToggleBtn: TextView? = null
+    private var modeCard: OverlayUiKit.SquareCardRefs? = null
+    private var boostCard: OverlayUiKit.SquareCardRefs? = null
+    private var crosshairCard: OverlayUiKit.SquareCardRefs? = null
+    private var triggerCard: OverlayUiKit.SquareCardRefs? = null
+    private var keyCard: OverlayUiKit.SquareCardRefs? = null
+    private var dndCard: OverlayUiKit.SquareCardRefs? = null
+    private var recCard: OverlayUiKit.SquareCardRefs? = null
+    private var pingCard: OverlayUiKit.SquareCardRefs? = null
 
-    private var isExpanded = false
-    private var matchTimerRunning = false
-    private var matchTimerSec = 0
+    // Trigger & Key sub-bars
+    private var triggerBar: LinearLayout? = null
+    private var triggerCpsLabel: TextView? = null
+    private var triggerSpamBtn: TextView? = null
+    private var keyBar: LinearLayout? = null
+    private var keyBindBtn: TextView? = null
+    private var keyAccessBtn: TextView? = null
+    private var sensQuickRow: LinearLayout? = null
+    private var sens15Btn: TextView? = null
+    private var sens30Btn: TextView? = null
+    private var sens50Btn: TextView? = null
+
     private var latestProfile = TuningProfile()
+    private var boostTextOverride: String? = null
+    private var pingTextOverride: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        kit = OverlayUiKit(this)
         createNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -148,7 +157,7 @@ class FloatingHudService : Service() {
         FloatingHudBus.setRunning(true)
 
         if (Settings.canDrawOverlays(this)) {
-            attachWindows()
+            attachMainOverlay()
         }
     }
 
@@ -164,10 +173,10 @@ class FloatingHudService : Service() {
     }
 
     override fun onDestroy() {
+        TriggerKeyController.stopSpam()
         FloatingHudBus.setRunning(false)
         syncJob?.cancel()
-        timerJob?.cancel()
-        detachWindows()
+        detachAllWindows()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -181,7 +190,7 @@ class FloatingHudService : Service() {
         }
     }
 
-    private fun attachWindows() {
+    private fun attachMainOverlay() {
         if (rootFrame != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
@@ -193,14 +202,14 @@ class FloatingHudService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(10)
-            y = dp(90)
+            x = kit.dp(10)
+            y = kit.dp(88)
         }
         rootParams = params
 
         val frame = FrameLayout(this)
         val pill = buildCollapsedPill()
-        val panel = buildExpandedPanel()
+        val panel = buildSquareCardPanel()
         panel.visibility = View.GONE
 
         frame.addView(pill)
@@ -214,32 +223,26 @@ class FloatingHudService : Service() {
     }
 
     private fun buildCollapsedPill(): LinearLayout {
-        val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#EA090D16"))
-            setStroke(dp(1.5f), Color.parseColor("#00F0FF"))
-            cornerRadius = dpF(16f)
-        }
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = bg
-            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = kit.boxDrawable("#EA090D16", "#00F0FF", 12f, 1.4f)
+            setPadding(kit.dp(9), kit.dp(7), kit.dp(10), kit.dp(7))
         }
-
-        val ffBadge = makeMonoText("FF", 11f, "#07090E", bold = true).apply {
+        val ffBadge = kit.monoText("FF", 10.5f, "#07090E", bold = true).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#00F0FF"))
-                cornerRadius = dpF(6f)
+                cornerRadius = kit.dpF(6f)
             }
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(kit.dp(6), kit.dp(2), kit.dp(6), kit.dp(2))
         }
-        val fpsTv = makeMonoText("60", 12f, "#00E676", bold = true).apply {
-            setPadding(dp(7), 0, dp(5), 0)
+        val fpsTv = kit.monoText("60", 11.5f, "#00E676", bold = true).apply {
+            setPadding(kit.dp(7), 0, kit.dp(5), 0)
         }
-        val tempTv = makeMonoText("34°", 11f, "#FF9E00", bold = true).apply {
-            setPadding(0, 0, dp(5), 0)
+        val tempTv = kit.monoText("34°", 11f, "#FF9E00", bold = true).apply {
+            setPadding(0, 0, kit.dp(5), 0)
         }
-        val pingTv = makeMonoText("--ms", 10f, "#94A3B8", bold = false)
+        val pingTv = kit.monoText("--ms", 10f, "#94A3B8", bold = false)
 
         pillFpsView = fpsTv
         pillTempView = tempTv
@@ -249,137 +252,139 @@ class FloatingHudService : Service() {
         pill.addView(fpsTv)
         pill.addView(tempTv)
         pill.addView(pingTv)
-
-        attachDragAndTap(pill) { setExpandedState(true) }
+        attachDragAndTap(pill, { rootParams }, { rootFrame }) { setExpandedState(true) }
         return pill
     }
 
-    private fun buildExpandedPanel(): LinearLayout {
-        val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#F20B101B"))
-            setStroke(dp(1.2f), Color.parseColor("#00F0FF"))
-            cornerRadius = dpF(14f)
-        }
+    private fun buildSquareCardPanel(): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = bg
-            setPadding(dp(12), dp(10), dp(12), dp(12))
-            layoutParams = FrameLayout.LayoutParams(dp(296), FrameLayout.LayoutParams.WRAP_CONTENT)
+            background = kit.boxDrawable("#F20A0F1A", "#00F0FF", 14f, 1.3f)
+            setPadding(kit.dp(11), kit.dp(10), kit.dp(11), kit.dp(10))
+            layoutParams = FrameLayout.LayoutParams(kit.dp(304), FrameLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        // Header (also draggable)
+        // Top Bar (draggable)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, kit.dp(6))
         }
-        val title = makeMonoText("FREE FIRE • VIP", 12f, "#00F0FF", bold = true).apply {
+        val title = kit.monoText("NASH • FREE FIRE VIP", 11.5f, "#00F0FF", bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val minBtn = makeHeaderAction("—", "#94A3B8") { setExpandedState(false) }
-        val closeBtn = makeHeaderAction("✕", "#FF2A5F") { stopSelf() }
+        val minBtn = kit.monoText("—", 14f, "#94A3B8", bold = true).apply {
+            setPadding(kit.dp(10), kit.dp(2), kit.dp(6), kit.dp(2))
+            setOnClickListener { setExpandedState(false) }
+        }
+        val closeBtn = kit.monoText("✕", 13.5f, "#FF2A5F", bold = true).apply {
+            setPadding(kit.dp(8), kit.dp(2), kit.dp(2), kit.dp(2))
+            setOnClickListener { stopSelf() }
+        }
         header.addView(title)
         header.addView(minBtn)
         header.addView(closeBtn)
-        attachDragAndTap(header) {}
+        attachDragAndTap(header, { rootParams }, { rootFrame }) {}
         panel.addView(header)
 
-        // Live telemetry bar
-        val stats = makeMonoText("60 FPS • 34.0°C • 60Hz • --ms", 11f, "#E2E8F0", bold = true).apply {
-            background = boxDrawable("#141B29", "#1E293B", 8f)
+        // Telemetry Strip
+        val statsTv = kit.monoText("60 FPS • 34°C • 60Hz • --ms", 10.5f, "#E2E8F0", bold = true).apply {
+            background = kit.boxDrawable("#141B29", "#1E293B", 8f)
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(kit.dp(8), kit.dp(6), kit.dp(8), kit.dp(6))
         }
-        panelStatsView = stats
-        panel.addView(stats, matchWrapParams(bottom = 8))
+        panelStatsView = statsTv
+        panel.addView(statsTv, matchWrap(8))
 
-        // Mode switcher: ECO / SMART / BEAST
-        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val modes = mutableMapOf<RefreshRateMode, TextView>()
-        RefreshRateMode.entries.forEachIndexed { idx, mode ->
-            val chip = makeChipButton(mode.shortLabel) { applyPerformanceMode(mode) }
-            modes[mode] = chip
-            modeRow.addView(chip, weightParams(right = if (idx < 2) 6 else 0))
-        }
-        modeChips = modes
-        panel.addView(modeRow, matchWrapParams(bottom = 8))
+        // Row 1 of Square Cards (4 cards)
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val mCard = kit.makeSquareCard("HZ", "MODE", "AUTO") { cyclePerformanceMode() }
+        val bCard = kit.makeSquareCard("RAM", "BOOST", "TAP") { runOverlayBoost() }
+        val cCard = kit.makeSquareCard("AIM", "TÂM ẢO", "OFF") { toggleCrosshair() }
+        val tCard = kit.makeSquareCard("SPAM", "TRIGGER", "OFF") { toggleTriggerMode() }
+        modeCard = mCard
+        boostCard = bCard
+        crosshairCard = cCard
+        triggerCard = tCard
+        addSquareCardToRow(row1, mCard.container, rightMargin = 6)
+        addSquareCardToRow(row1, bCard.container, rightMargin = 6)
+        addSquareCardToRow(row1, cCard.container, rightMargin = 6)
+        addSquareCardToRow(row1, tCard.container, rightMargin = 0)
+        panel.addView(row1, matchWrap(6))
 
-        // VIP Quick Action Grid (2x3)
-        val gridRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val bTile = makeGridTile("Boost RAM") { runOverlayBoost() }
-        val cTile = makeGridTile("Tâm Ảo") { toggleCrosshair() }
-        val dTile = makeGridTile("Chặn TB") { toggleDnd() }
-        boostTile = bTile
-        crosshairTile = cTile
-        dndTile = dTile
-        gridRow1.addView(bTile, weightParams(right = 6))
-        gridRow1.addView(cTile, weightParams(right = 6))
-        gridRow1.addView(dTile, weightParams())
-        panel.addView(gridRow1, matchWrapParams(bottom = 6))
+        // Row 2 of Square Cards (4 cards)
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val kCard = kit.makeSquareCard("MAP", "KEY PHÍM", "OFF") { toggleKeyMode() }
+        val dCard = kit.makeSquareCard("DND", "CHẶN TB", "OFF") { toggleDnd() }
+        val rCard = kit.makeSquareCard("MP4", "QUAY", "60FPS") { toggleRecording() }
+        val pCard = kit.makeSquareCard("NET", "PING", "--ms") { refreshPing() }
+        keyCard = kCard
+        dndCard = dCard
+        recCard = rCard
+        pingCard = pCard
+        addSquareCardToRow(row2, kCard.container, rightMargin = 6)
+        addSquareCardToRow(row2, dCard.container, rightMargin = 6)
+        addSquareCardToRow(row2, rCard.container, rightMargin = 6)
+        addSquareCardToRow(row2, pCard.container, rightMargin = 0)
+        panel.addView(row2, matchWrap(8))
 
-        val gridRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val rTile = makeGridTile("Quay MP4") { toggleRecording() }
-        val pTile = makeGridTile("Đo Ping") { refreshPing() }
-        val aTile = makeGridTile("Chống Nóng") { toggleAntiLag() }
-        recTile = rTile
-        pingTile = pTile
-        antiLagTile = aTile
-        gridRow2.addView(rTile, weightParams(right = 6))
-        gridRow2.addView(pTile, weightParams(right = 6))
-        gridRow2.addView(aTile, weightParams())
-        panel.addView(gridRow2, matchWrapParams(bottom = 8))
-
-        // Crosshair quick controls (visible when crosshair ON)
-        val chRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            visibility = View.GONE
-        }
-        val sChip = makeChipButton("Chữ Thập") { cycleCrosshairStyle() }
-        val colChip = makeChipButton("Cyan") { cycleCrosshairColor() }
-        val szChip = makeChipButton("18dp") { cycleCrosshairSize() }
-        styleChip = sChip
-        colorChip = colChip
-        sizeChip = szChip
-        chRow.addView(sChip, weightParams(right = 6))
-        chRow.addView(colChip, weightParams(right = 6))
-        chRow.addView(szChip, weightParams())
-        crosshairConfigRow = chRow
-        panel.addView(chRow, matchWrapParams(bottom = 8))
-
-        // Free Fire Aim Presets Row
-        val aimRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        aimRow.addView(makeChipButton("Kéo Tâm") {
-            applyAimPreset(1.45f, 1.85f, TouchCurveType.EXPONENTIAL, "Preset Kéo Tâm FF")
-        }, weightParams(right = 6))
-        aimRow.addView(makeChipButton("Cân Bằng") {
-            applyAimPreset(1.25f, 1.25f, TouchCurveType.LINEAR, "Preset Cân Bằng")
-        }, weightParams(right = 6))
-        aimRow.addView(makeChipButton("AWM") {
-            applyAimPreset(0.95f, 0.90f, TouchCurveType.SNIPER, "Preset AWM")
-        }, weightParams())
-        panel.addView(aimRow, matchWrapParams(bottom = 8))
-
-        // Match Timer Row
-        val timerRow = LinearLayout(this).apply {
+        // Trigger Target Controls Bar (shown when Trigger ON)
+        val tBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = boxDrawable("#141B29", "#1E293B", 8f)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = kit.boxDrawable("#131A27", "#FF2A5F", 8f)
+            setPadding(kit.dp(8), kit.dp(5), kit.dp(8), kit.dp(5))
+            visibility = View.GONE
         }
-        val tLabel = makeMonoText("Bo Timer  00:00", 11f, "#CBD5E1", bold = true).apply {
+        val tCpsTv = kit.monoText("T1 • 12/s", 10f, "#F1F5F9", bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val tToggle = makeMiniAction("Bắt đầu", "#00F0FF") { toggleMatchTimer() }
-        val tReset = makeMiniAction("Reset", "#94A3B8") { resetMatchTimer() }
-        timerTextView = tLabel
-        timerToggleBtn = tToggle
-        timerRow.addView(tLabel)
-        timerRow.addView(tToggle)
-        timerRow.addView(tReset)
-        panel.addView(timerRow, matchWrapParams(bottom = 6))
+        val minusBtn = kit.makeMiniPill("-", "#CBD5E1") { adjustTriggerCps(-2) }
+        val plusBtn = kit.makeMiniPill("+", "#CBD5E1") { adjustTriggerCps(2) }
+        val spamBtn = kit.makeMiniPill("SPAM", "#FF2A5F") { toggleTriggerSpam() }
+        triggerCpsLabel = tCpsTv
+        triggerSpamBtn = spamBtn
+        tBar.addView(tCpsTv)
+        tBar.addView(minusBtn, wrapWithLeft(4))
+        tBar.addView(plusBtn, wrapWithLeft(4))
+        tBar.addView(spamBtn, wrapWithLeft(6))
+        triggerBar = tBar
+        panel.addView(tBar, matchWrap(6))
 
-        // Action status line
-        val statusTv = makeMonoText("Sẵn sàng • Chạm để tùy chỉnh", 10f, "#00E676", bold = false)
+        // Key Mode Controls Bar (shown when Key Mode ON)
+        val kBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = kit.boxDrawable("#131A27", "#7C4DFF", 8f)
+            setPadding(kit.dp(8), kit.dp(5), kit.dp(8), kit.dp(5))
+            visibility = View.GONE
+        }
+        val kBind = kit.makeMiniPill("Phím: Vol+", "#00F0FF") { cycleKeyBinding() }
+        val kAcc = kit.makeMiniPill("DV Trợ năng", "#FF9E00") {
+            runCatching { startActivity(TriggerKeyController.buildAccessibilitySettingsIntent()) }
+        }
+        keyBindBtn = kBind
+        keyAccessBtn = kAcc
+        kBar.addView(kBind, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        kBar.addView(kAcc, wrapWithLeft(6))
+        keyBar = kBar
+        panel.addView(kBar, matchWrap(6))
+
+        // Quick Nebula X/Y Sensitivity Bar (up to 5.00x)
+        val sRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val s15 = kit.makeMiniPill("XY 1.5x", "#CBD5E1") { applyQuickSens(1.50f, 1.80f) }
+        val s30 = kit.makeMiniPill("XY 3.0x", "#CBD5E1") { applyQuickSens(3.00f, 3.40f) }
+        val s50 = kit.makeMiniPill("XY 5.0x", "#CBD5E1") { applyQuickSens(4.50f, 5.00f) }
+        sens15Btn = s15
+        sens30Btn = s30
+        sens50Btn = s50
+        sRow.addView(s15, weightParams(6))
+        sRow.addView(s30, weightParams(6))
+        sRow.addView(s50, weightParams(0))
+        sensQuickRow = sRow
+        panel.addView(sRow, matchWrap(6))
+
+        val statusTv = kit.monoText("Sẵn sàng • Giữ nút FF để kéo", 9.5f, "#00E676", bold = false)
         panelStatusView = statusTv
         panel.addView(statusTv)
 
@@ -393,11 +398,22 @@ class FloatingHudService : Service() {
             combine(
                 TelemetryBus.snapshot,
                 repo.profileFlow,
-                ScreenRecorderBus.state
-            ) { snap, prof, rec -> Triple(snap, prof, rec) }.collect { (snap, prof, rec) ->
+                ScreenRecorderBus.state,
+                TriggerKeyController.isSpamming,
+                TriggerKeyController.serviceConnected
+            ) { snap, prof, rec, spamming, accConnected ->
+                OverlayUiSnapshot(snap, prof, rec, spamming, accConnected)
+            }.collect { state ->
+                val snap = state.snap
+                val prof = state.prof
+                val rec = state.rec
                 latestProfile = prof
 
-                // Update pill
+                TriggerKeyController.keyModeEnabled = prof.keyModeEnabled
+                TriggerKeyController.activeBinding = prof.keyBinding
+                TriggerKeyController.targetCps = prof.triggerCps
+                updateTargetScreenCoords(prof)
+
                 pillFpsView?.text = "${snap.currentFps}"
                 pillFpsView?.setTextColor(
                     when {
@@ -414,13 +430,12 @@ class FloatingHudService : Service() {
                         ThermalStatusLevel.THROTTLED -> Color.parseColor("#FF2A5F")
                     }
                 )
-                pillPingView?.text = if (snap.pingMs >= 0) "${snap.pingMs}ms" else "--"
+                val pingTxt = if (snap.pingMs >= 0) "${snap.pingMs}ms" else "--"
+                pillPingView?.text = pingTxt
 
-                // Update expanded telemetry
-                val pingTxt = if (snap.pingMs >= 0) "${snap.pingMs}ms" else "--ms"
                 panelStatsView?.text = String.format(
                     Locale.US,
-                    "%d FPS • %.1f°C • %dHz • %s • %d%%",
+                    "%d FPS • %.0f°C • %dHz • %s • %d%%",
                     snap.currentFps,
                     snap.temperatureCelsius,
                     snap.activeRefreshRateHz.roundToInt(),
@@ -428,34 +443,48 @@ class FloatingHudService : Service() {
                     snap.batteryPercent
                 )
 
-                // Mode chips
-                modeChips.forEach { (mode, tv) ->
-                    val selected = prof.targetHzMode == mode
-                    styleToggleChip(tv, selected, "#00F0FF")
-                }
+                // Style 8 Square Cards
+                kit.styleSquareCard(modeCard, true, "#00F0FF", prof.targetHzMode.shortLabel)
+                kit.styleSquareCard(boostCard, boostTextOverride != null, "#FF9E00", boostTextOverride ?: "TỐI ƯU")
+                kit.styleSquareCard(crosshairCard, prof.crosshairEnabled, "#00F0FF", if (prof.crosshairEnabled) prof.crosshairStyle.label else "OFF")
+                kit.styleSquareCard(triggerCard, prof.triggerEnabled, "#FF2A5F", if (state.spamming) "SPAMMING" else if (prof.triggerEnabled) "${prof.triggerCps}/s" else "OFF")
+                kit.styleSquareCard(keyCard, prof.keyModeEnabled, "#7C4DFF", if (prof.keyModeEnabled) prof.keyBinding.label else "OFF")
+                kit.styleSquareCard(dndCard, prof.dndEnabled, "#FF9E00", if (prof.dndEnabled) "BẬT" else "OFF")
+                val recStateText = if (rec.isRecording) String.format(Locale.US, "%02d:%02d", rec.elapsedSeconds / 60, rec.elapsedSeconds % 60) else "${prof.recordTargetFps}FPS"
+                kit.styleSquareCard(recCard, rec.isRecording, "#FF2A5F", recStateText)
+                kit.styleSquareCard(pingCard, snap.pingMs in 1..60, "#00E676", pingTextOverride ?: pingTxt)
 
-                // Grid tile states
-                styleToggleChip(crosshairTile, prof.crosshairEnabled, "#00F0FF")
-                styleToggleChip(dndTile, prof.dndEnabled, "#FF9E00")
-                styleToggleChip(antiLagTile, prof.smartAntiLagEnabled, "#00E676")
-                if (rec.isRecording) {
-                    val m = rec.elapsedSeconds / 60
-                    val s = rec.elapsedSeconds % 60
-                    recTile?.text = String.format(Locale.US, "Dừng %02d:%02d", m, s)
-                    styleToggleChip(recTile, true, "#FF2A5F")
-                } else {
-                    recTile?.text = "Quay MP4"
-                    styleToggleChip(recTile, false, "#FF2A5F")
-                }
+                // Sub-bars
+                triggerBar?.visibility = if (prof.triggerEnabled) View.VISIBLE else View.GONE
+                triggerCpsLabel?.text = "T1 • ${prof.triggerCps}/s"
+                triggerSpamBtn?.text = if (state.spamming) "DỪNG" else "SPAM"
+                triggerSpamBtn?.setTextColor(Color.parseColor(if (state.spamming) "#00E676" else "#FF2A5F"))
 
-                // Crosshair sub-row + overlay window
-                crosshairConfigRow?.visibility = if (prof.crosshairEnabled) View.VISIBLE else View.GONE
-                styleChip?.text = prof.crosshairStyle.label
-                colorChip?.text = prof.crosshairColor.label
-                sizeChip?.text = "${prof.crosshairSizeDp}dp"
+                keyBar?.visibility = if (prof.keyModeEnabled) View.VISIBLE else View.GONE
+                keyBindBtn?.text = prof.keyBinding.label
+                keyAccessBtn?.text = if (state.accConnected) "Trợ năng: OK" else "Bật Trợ năng"
+                keyAccessBtn?.setTextColor(Color.parseColor(if (state.accConnected) "#00E676" else "#FF9E00"))
+
+                // Quick sens highlights
+                sens15Btn?.setTextColor(Color.parseColor(if (prof.sensitivityY < 2.3f) "#00F0FF" else "#CBD5E1"))
+                sens30Btn?.setTextColor(Color.parseColor(if (prof.sensitivityY in 2.3f..4.0f) "#00F0FF" else "#CBD5E1"))
+                sens50Btn?.setTextColor(Color.parseColor(if (prof.sensitivityY > 4.0f) "#00F0FF" else "#CBD5E1"))
+
                 syncCrosshairWindow(prof)
+                syncTargetPinWindow(prof, state.spamming)
+                syncFloatingKeyWindow(prof, state.spamming)
             }
         }
+    }
+
+    private fun updateTargetScreenCoords(prof: TuningProfile) {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager?.defaultDisplay?.getRealMetrics(dm)
+        val w = dm.widthPixels.coerceAtLeast(720)
+        val h = dm.heightPixels.coerceAtLeast(1280)
+        TriggerKeyController.targetScreenX = prof.triggerNormX * w
+        TriggerKeyController.targetScreenY = prof.triggerNormY * h
     }
 
     private fun syncCrosshairWindow(prof: TuningProfile) {
@@ -463,74 +492,146 @@ class FloatingHudService : Service() {
         if (!prof.crosshairEnabled) {
             crosshairView?.let { runCatching { windowManager?.removeView(it) } }
             crosshairView = null
-            crosshairParams = null
             return
         }
         val view = crosshairView ?: CrosshairOverlayView(this).also { v ->
-            val sizePx = dp(64)
+            val sz = kit.dp(64)
             val lp = WindowManager.LayoutParams(
-                sizePx,
-                sizePx,
+                sz,
+                sz,
                 overlayLayoutType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.CENTER
-            }
-            crosshairParams = lp
+            ).apply { gravity = Gravity.CENTER }
             crosshairView = v
             runCatching { windowManager?.addView(v, lp) }
         }
-        view.updateConfig(
-            newStyle = prof.crosshairStyle,
-            argb = prof.crosshairColor.argb.toInt(),
-            sizeDp = prof.crosshairSizeDp
+        view.updateConfig(prof.crosshairStyle, prof.crosshairColor.argb.toInt(), prof.crosshairSizeDp)
+    }
+
+    private fun syncTargetPinWindow(prof: TuningProfile, isSpamming: Boolean) {
+        if (!Settings.canDrawOverlays(this)) return
+        if (!prof.triggerEnabled) {
+            targetPinView?.let { runCatching { windowManager?.removeView(it) } }
+            targetPinView = null
+            targetPinParams = null
+            return
+        }
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager?.defaultDisplay?.getRealMetrics(dm)
+        val screenW = dm.widthPixels.coerceAtLeast(720)
+        val screenH = dm.heightPixels.coerceAtLeast(1280)
+
+        val pin = targetPinView ?: kit.monoText("T1", 11f, "#FFFFFF", bold = true).also { v ->
+            v.gravity = Gravity.CENTER
+            val sizePx = kit.dp(42)
+            val lp = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                overlayLayoutType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = (prof.triggerNormX * screenW - sizePx / 2f).roundToInt()
+                y = (prof.triggerNormY * screenH - sizePx / 2f).roundToInt()
+            }
+            targetPinParams = lp
+            targetPinView = v
+            attachPinDrag(v, lp, sizePx, screenW, screenH)
+            runCatching { windowManager?.addView(v, lp) }
+        }
+        pin.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(if (isSpamming) "#88FF2A5F" else "#5500F0FF"))
+            setStroke(kit.dp(2f), Color.parseColor(if (isSpamming) "#FF2A5F" else "#00F0FF"))
+        }
+    }
+
+    private fun syncFloatingKeyWindow(prof: TuningProfile, isSpamming: Boolean) {
+        if (!Settings.canDrawOverlays(this)) return
+        if (!prof.keyModeEnabled) {
+            floatingKeyView?.let { runCatching { windowManager?.removeView(it) } }
+            floatingKeyView = null
+            floatingKeyParams = null
+            return
+        }
+        val btn = floatingKeyView ?: kit.monoText("K1", 12f, "#00F0FF", bold = true).also { v ->
+            v.gravity = Gravity.CENTER
+            val sizePx = kit.dp(46)
+            val lp = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                overlayLayoutType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = kit.dp(16)
+                y = kit.dp(240)
+            }
+            floatingKeyParams = lp
+            floatingKeyView = v
+            attachDragAndTap(v, { floatingKeyParams }, { floatingKeyView }) {
+                TriggerKeyController.toggleSpam(applicationContext)
+            }
+            runCatching { windowManager?.addView(v, lp) }
+        }
+        btn.background = kit.boxDrawable(
+            bgHex = if (isSpamming) "#66FF2A5F" else "#CC0B101B",
+            strokeHex = if (isSpamming) "#FF2A5F" else "#7C4DFF",
+            radiusDp = 10f,
+            strokeDp = 1.6f
         )
+        btn.setTextColor(Color.parseColor(if (isSpamming) "#FFFFFF" else "#00F0FF"))
     }
 
     private fun setExpandedState(expand: Boolean) {
-        isExpanded = expand
         collapsedPill?.visibility = if (expand) View.GONE else View.VISIBLE
         expandedPanel?.visibility = if (expand) View.VISIBLE else View.GONE
     }
 
-    private fun applyPerformanceMode(mode: RefreshRateMode) {
+    private fun cyclePerformanceMode() {
         SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
+        val all = RefreshRateMode.entries
+        val next = all[(latestProfile.targetHzMode.ordinal + 1) % all.size]
         serviceScope.launch {
-            val repo = NashAppContainer.repository(applicationContext)
-            repo.updateProfile { it.copy(targetHzMode = mode) }
+            NashAppContainer.repository(applicationContext).updateProfile { it.copy(targetHzMode = next) }
             val snap = TelemetryBus.snapshot.value
-            val targetHz = NashNativeEngine.computeAdaptiveTargetHz(
-                mode = mode,
-                currentTempC = snap.temperatureCelsius,
-                thermalCeilingC = latestProfile.thermalCeilingC,
-                maxHardwareHz = snap.maxSupportedHz,
-                smartAntiLag = latestProfile.smartAntiLagEnabled
+            val hz = NashNativeEngine.computeAdaptiveTargetHz(
+                next,
+                snap.temperatureCelsius,
+                latestProfile.thermalCeilingC,
+                snap.maxSupportedHz,
+                latestProfile.smartAntiLagEnabled
             )
-            val shizukuOk = NashAppContainer.shizuku(applicationContext).applyFreeFireProfile(
-                edition = latestProfile.selectedEdition,
-                brand = snap.brandType,
-                targetHz = targetHz,
-                mode = mode,
-                renderScale = latestProfile.renderScale
+            val ok = NashAppContainer.shizuku(applicationContext).applyFreeFireProfile(
+                latestProfile.selectedEdition,
+                snap.brandType,
+                hz,
+                next,
+                latestProfile.renderScale
             )
-            panelStatusView?.text = "${mode.title}: ${targetHz.toInt()}Hz ${if (shizukuOk) "(Shizuku)" else "(HUD)"}"
+            panelStatusView?.text = "${next.title}: ${hz.toInt()}Hz ${if (ok) "(Shizuku)" else ""}"
         }
     }
 
     private fun runOverlayBoost() {
         SoundFxEngine.playBoostEngage(latestProfile.soundFxEnabled)
-        boostTile?.text = "Đang tối ưu..."
+        boostTextOverride = "..."
         serviceScope.launch {
             val report = NashAppContainer.turboBoost(applicationContext)
                 .runSmartTurboBoost(TelemetryBus.snapshot.value, latestProfile)
-            boostTile?.text = "+${report.freedRamMb}MB"
-            panelStatusView?.text = "Giải phóng ${report.freedRamMb}MB • ${report.targetHz}Hz"
+            boostTextOverride = "+${report.freedRamMb}M"
+            panelStatusView?.text = "+${report.freedRamMb}MB RAM • ${report.targetHz}Hz"
             delay(1800L)
-            boostTile?.text = "Boost RAM"
+            boostTextOverride = null
         }
     }
 
@@ -543,31 +644,51 @@ class FloatingHudService : Service() {
         }
     }
 
-    private fun cycleCrosshairStyle() {
+    private fun toggleTriggerMode() {
         SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
-        val all = CrosshairStyle.entries
-        val next = all[(latestProfile.crosshairStyle.ordinal + 1) % all.size]
+        val next = !latestProfile.triggerEnabled
+        if (!next) TriggerKeyController.stopSpam()
         serviceScope.launch {
-            NashAppContainer.repository(applicationContext).updateProfile { it.copy(crosshairStyle = next) }
+            NashAppContainer.repository(applicationContext).updateProfile {
+                it.copy(triggerEnabled = next)
+            }
+        }
+        panelStatusView?.text = if (next) "Kéo nút T1 vào điểm muốn spam" else "Đã tắt Trigger Target"
+    }
+
+    private fun adjustTriggerCps(delta: Int) {
+        val next = (latestProfile.triggerCps + delta).coerceIn(2, 25)
+        serviceScope.launch {
+            NashAppContainer.repository(applicationContext).updateProfile { it.copy(triggerCps = next) }
         }
     }
 
-    private fun cycleCrosshairColor() {
-        SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
-        val all = CrosshairColorPreset.entries
-        val next = all[(latestProfile.crosshairColor.ordinal + 1) % all.size]
-        serviceScope.launch {
-            NashAppContainer.repository(applicationContext).updateProfile { it.copy(crosshairColor = next) }
+    private fun toggleTriggerSpam() {
+        if (!TriggerKeyController.serviceConnected.value &&
+            NashAppContainer.shizuku(applicationContext).state.value.isUserServiceBound.not()
+        ) {
+            panelStatusView?.text = "Cần bật Dịch vụ Trợ năng hoặc Shizuku"
+            runCatching { startActivity(TriggerKeyController.buildAccessibilitySettingsIntent()) }
+            return
         }
+        val active = TriggerKeyController.toggleSpam(applicationContext)
+        panelStatusView?.text = if (active) "Đang spam T1 (${latestProfile.triggerCps}/s)" else "Đã dừng spam T1"
     }
 
-    private fun cycleCrosshairSize() {
+    private fun toggleKeyMode() {
         SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
-        val sizes = listOf(14, 18, 24, 30)
-        val idx = sizes.indexOf(latestProfile.crosshairSizeDp)
-        val next = sizes[(idx + 1) % sizes.size]
+        val next = !latestProfile.keyModeEnabled
         serviceScope.launch {
-            NashAppContainer.repository(applicationContext).updateProfile { it.copy(crosshairSizeDp = next) }
+            NashAppContainer.repository(applicationContext).updateProfile { it.copy(keyModeEnabled = next) }
+        }
+        panelStatusView?.text = if (next) "Key Mode BẬT • Chạm K1 hoặc phím âm lượng" else "Key Mode TẮT"
+    }
+
+    private fun cycleKeyBinding() {
+        val all = KeyTriggerBinding.entries
+        val next = all[(latestProfile.keyBinding.ordinal + 1) % all.size]
+        serviceScope.launch {
+            NashAppContainer.repository(applicationContext).updateProfile { it.copy(keyBinding = next) }
         }
     }
 
@@ -583,7 +704,6 @@ class FloatingHudService : Service() {
         serviceScope.launch {
             NashAppContainer.repository(applicationContext).updateProfile { it.copy(dndEnabled = next) }
         }
-        panelStatusView?.text = if (next) "Đã bật Chặn Thông Báo" else "Đã tắt Chặn Thông Báo"
     }
 
     private fun toggleRecording() {
@@ -598,76 +718,93 @@ class FloatingHudService : Service() {
 
     private fun refreshPing() {
         SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
-        pingTile?.text = "Đang đo..."
+        pingTextOverride = "..."
         serviceScope.launch {
             val ms = TelemetryBus.refreshPingNow()
-            pingTile?.text = if (ms >= 0) "${ms}ms" else "Lỗi mạng"
-            panelStatusView?.text = if (ms >= 0) "Ping hiện tại: ${ms}ms" else "Không có kết nối mạng"
-            delay(1800L)
-            pingTile?.text = "Đo Ping"
+            pingTextOverride = if (ms >= 0) "${ms}ms" else "ERR"
+            panelStatusView?.text = if (ms >= 0) "Ping: ${ms}ms" else "Không có mạng"
+            delay(1500L)
+            pingTextOverride = null
         }
     }
 
-    private fun toggleAntiLag() {
-        SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
-        val next = !latestProfile.smartAntiLagEnabled
-        serviceScope.launch {
-            NashAppContainer.repository(applicationContext).updateProfile {
-                it.copy(smartAntiLagEnabled = next)
-            }
-        }
-        panelStatusView?.text = if (next) "Thermal Guard: BẬT" else "Thermal Guard: TẮT"
-    }
-
-    private fun applyAimPreset(x: Float, y: Float, curve: TouchCurveType, msg: String) {
+    private fun applyQuickSens(x: Float, y: Float) {
         SoundFxEngine.playTacticalClick(latestProfile.soundFxEnabled)
         serviceScope.launch {
             NashAppContainer.repository(applicationContext).updateProfile {
-                it.copy(sensitivityX = x, sensitivityY = y, touchCurveType = curve)
+                it.copy(sensitivityX = x, sensitivityY = y, touchCurveType = TouchCurveType.EXPONENTIAL)
             }
-        }
-        panelStatusView?.text = msg
-    }
-
-    private fun toggleMatchTimer() {
-        matchTimerRunning = !matchTimerRunning
-        timerToggleBtn?.text = if (matchTimerRunning) "Dừng" else "Chạy"
-        if (matchTimerRunning) {
-            timerJob?.cancel()
-            timerJob = serviceScope.launch {
-                while (isActive && matchTimerRunning) {
-                    delay(1000L)
-                    matchTimerSec++
-                    updateTimerText()
-                }
-            }
-        } else {
-            timerJob?.cancel()
+            val (ok, ptr) = TouchScannerEngine.applySystemTouchSensitivity(
+                applicationContext,
+                latestProfile.selectedEdition,
+                x,
+                y,
+                latestProfile.touchSamplingBoost
+            )
+            panelStatusView?.text = "XY ${x}/${y} • Ptr $ptr ${if (ok) "(Shizuku)" else ""}"
         }
     }
 
-    private fun resetMatchTimer() {
-        matchTimerRunning = false
-        timerJob?.cancel()
-        matchTimerSec = 0
-        timerToggleBtn?.text = "Bắt đầu"
-        updateTimerText()
-    }
-
-    private fun updateTimerText() {
-        val m = matchTimerSec / 60
-        val s = matchTimerSec % 60
-        timerTextView?.text = String.format(Locale.US, "Bo Timer  %02d:%02d", m, s)
-    }
-
-    private fun detachWindows() {
+    private fun detachAllWindows() {
         rootFrame?.let { runCatching { windowManager?.removeView(it) } }
         rootFrame = null
         crosshairView?.let { runCatching { windowManager?.removeView(it) } }
         crosshairView = null
+        targetPinView?.let { runCatching { windowManager?.removeView(it) } }
+        targetPinView = null
+        floatingKeyView?.let { runCatching { windowManager?.removeView(it) } }
+        floatingKeyView = null
     }
 
-    private fun attachDragAndTap(target: View, onTap: () -> Unit) {
+    private fun attachPinDrag(
+        pin: View,
+        lp: WindowManager.LayoutParams,
+        sizePx: Int,
+        screenW: Int,
+        screenH: Int
+    ) {
+        var initX = 0
+        var initY = 0
+        var touchX = 0f
+        var touchY = 0f
+        pin.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initX = lp.x
+                    initY = lp.y
+                    touchX = ev.rawX
+                    touchY = ev.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lp.x = (initX + (ev.rawX - touchX)).roundToInt().coerceIn(0, screenW - sizePx)
+                    lp.y = (initY + (ev.rawY - touchY)).roundToInt().coerceIn(0, screenH - sizePx)
+                    runCatching { windowManager?.updateViewLayout(pin, lp) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val normX = ((lp.x + sizePx / 2f) / screenW).coerceIn(0.05f, 0.95f)
+                    val normY = ((lp.y + sizePx / 2f) / screenH).coerceIn(0.05f, 0.95f)
+                    TriggerKeyController.targetScreenX = normX * screenW
+                    TriggerKeyController.targetScreenY = normY * screenH
+                    serviceScope.launch {
+                        NashAppContainer.repository(applicationContext).updateProfile {
+                            it.copy(triggerNormX = normX, triggerNormY = normY)
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun attachDragAndTap(
+        target: View,
+        getParams: () -> WindowManager.LayoutParams?,
+        getWindowView: () -> View?,
+        onTap: () -> Unit
+    ) {
         var initX = 0
         var initY = 0
         var touchX = 0f
@@ -675,8 +812,8 @@ class FloatingHudService : Service() {
         var moved = false
 
         target.setOnTouchListener { _, ev ->
-            val p = rootParams ?: return@setOnTouchListener false
-            val frame = rootFrame ?: return@setOnTouchListener false
+            val p = getParams() ?: return@setOnTouchListener false
+            val wView = getWindowView() ?: return@setOnTouchListener false
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initX = p.x
@@ -692,7 +829,7 @@ class FloatingHudService : Service() {
                     if (abs(dx) > 6 || abs(dy) > 6) moved = true
                     p.x = initX + dx
                     p.y = initY + dy
-                    runCatching { windowManager?.updateViewLayout(frame, p) }
+                    runCatching { windowManager?.updateViewLayout(wView, p) }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -704,82 +841,32 @@ class FloatingHudService : Service() {
         }
     }
 
-    private fun makeMonoText(text: String, sizeSp: Float, hex: String, bold: Boolean): TextView {
-        return TextView(this).apply {
-            this.text = text
-            textSize = sizeSp
-            setTextColor(Color.parseColor(hex))
-            typeface = Typeface.MONOSPACE
-            if (bold) setTypeface(typeface, Typeface.BOLD)
+    private fun addSquareCardToRow(row: LinearLayout, card: View, rightMargin: Int) {
+        val lp = LinearLayout.LayoutParams(0, kit.dp(62), 1f).apply {
+            this.rightMargin = kit.dp(rightMargin)
         }
+        row.addView(card, lp)
     }
 
-    private fun makeHeaderAction(label: String, hex: String, onClick: () -> Unit): TextView {
-        return makeMonoText(label, 14f, hex, bold = true).apply {
-            setPadding(dp(10), dp(4), dp(4), dp(4))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun makeMiniAction(label: String, hex: String, onClick: () -> Unit): TextView {
-        return makeMonoText(label, 10f, hex, bold = true).apply {
-            setPadding(dp(8), dp(4), dp(4), dp(4))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun makeChipButton(label: String, onClick: () -> Unit): TextView {
-        return makeMonoText(label, 10f, "#CBD5E1", bold = true).apply {
-            gravity = Gravity.CENTER
-            background = boxDrawable("#161D2B", "#2A364B", 8f)
-            setPadding(dp(6), dp(8), dp(6), dp(8))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun makeGridTile(label: String, onClick: () -> Unit): TextView {
-        return makeMonoText(label, 10f, "#E2E8F0", bold = true).apply {
-            gravity = Gravity.CENTER
-            background = boxDrawable("#161D2B", "#2A364B", 9f)
-            setPadding(dp(4), dp(11), dp(4), dp(11))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun styleToggleChip(tv: TextView?, active: Boolean, activeHex: String) {
-        tv ?: return
-        tv.background = boxDrawable(
-            bgHex = if (active) "#24" + activeHex.removePrefix("#") else "#161D2B",
-            strokeHex = if (active) activeHex else "#2A364B",
-            radiusDp = 8f
-        )
-        tv.setTextColor(Color.parseColor(if (active) activeHex else "#CBD5E1"))
-    }
-
-    private fun boxDrawable(bgHex: String, strokeHex: String, radiusDp: Float): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            setStroke(dp(1f), Color.parseColor(strokeHex))
-            cornerRadius = dpF(radiusDp)
-        }
-    }
-
-    private fun matchWrapParams(bottom: Int = 0): LinearLayout.LayoutParams {
+    private fun matchWrap(bottom: Int = 0): LinearLayout.LayoutParams {
         return LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(bottom) }
+        ).apply { bottomMargin = kit.dp(bottom) }
     }
 
     private fun weightParams(right: Int = 0): LinearLayout.LayoutParams {
         return LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            rightMargin = dp(right)
+            rightMargin = kit.dp(right)
         }
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
-    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
-    private fun dpF(v: Float): Float = v * resources.displayMetrics.density
+    private fun wrapWithLeft(left: Int): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = kit.dp(left) }
+    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -814,4 +901,12 @@ class FloatingHudService : Service() {
             .setOngoing(true)
             .build()
     }
+
+    private data class OverlayUiSnapshot(
+        val snap: com.example.model.TelemetrySnapshot,
+        val prof: TuningProfile,
+        val rec: com.example.model.RecorderState,
+        val spamming: Boolean,
+        val accConnected: Boolean
+    )
 }

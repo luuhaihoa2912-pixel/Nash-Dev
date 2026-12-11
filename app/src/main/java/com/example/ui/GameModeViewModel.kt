@@ -11,11 +11,13 @@ import com.example.engine.NashAppContainer
 import com.example.engine.NashNativeEngine
 import com.example.engine.SoundFxEngine
 import com.example.engine.TelemetryBus
+import com.example.engine.TouchScannerEngine
 import com.example.model.BoostReport
 import com.example.model.CrosshairColorPreset
 import com.example.model.CrosshairStyle
 import com.example.model.FreeFireEdition
 import com.example.model.FreeFireInstallState
+import com.example.model.KeyTriggerBinding
 import com.example.model.RecordResolution
 import com.example.model.RecordedClip
 import com.example.model.RecorderState
@@ -28,6 +30,7 @@ import com.example.service.FloatingHudBus
 import com.example.service.FloatingHudService
 import com.example.service.ScreenRecordService
 import com.example.service.ScreenRecorderBus
+import com.example.service.TriggerKeyController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class GameModeViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -47,6 +51,8 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
     val shizukuState: StateFlow<ShizukuState> = shizukuBridge.state
     val floatingHudRunning: StateFlow<Boolean> = FloatingHudBus.isRunning
     val recorderState: StateFlow<RecorderState> = ScreenRecorderBus.state
+    val accessibilityConnected: StateFlow<Boolean> = TriggerKeyController.serviceConnected
+    val triggerSpamming: StateFlow<Boolean> = TriggerKeyController.isSpamming
 
     val profile: StateFlow<TuningProfile> = repository.profileFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TuningProfile())
@@ -71,10 +77,24 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
     private val _actionBanner = MutableStateFlow<String?>(null)
     val actionBanner: StateFlow<String?> = _actionBanner.asStateFlow()
 
+    private val _showLaunchIntro = MutableStateFlow(false)
+    val showLaunchIntro: StateFlow<Boolean> = _showLaunchIntro.asStateFlow()
+
+    private var pendingLaunchMissingOverlayCallback: (() -> Unit)? = null
+
     init {
         TelemetryBus.start(application)
         shizukuBridge.register()
         refreshDeviceState()
+
+        // Keep TriggerKeyController synced with latest DataStore profile
+        viewModelScope.launch {
+            profile.collect { prof ->
+                TriggerKeyController.keyModeEnabled = prof.keyModeEnabled
+                TriggerKeyController.activeBinding = prof.keyBinding
+                TriggerKeyController.targetCps = prof.triggerCps
+            }
+        }
         viewModelScope.launch {
             _recordedClips.value = repository.loadNashRecordings()
         }
@@ -121,6 +141,10 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
 
     fun clearBanner() {
         _actionBanner.value = null
+    }
+
+    fun showInfoBanner(message: String) {
+        _actionBanner.value = message
     }
 
     fun selectEdition(edition: FreeFireEdition) {
@@ -205,15 +229,15 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun launchFreeFire(onNeedOverlayPermission: () -> Unit) {
+    fun requestLaunchFreeFire(onNeedOverlayPermission: () -> Unit) {
         SoundFxEngine.playBoostEngage(profile.value.soundFxEnabled)
-        val ctx = getApplication<Application>()
-        val edition = profile.value.selectedEdition
-        val launchIntent = ctx.packageManager.getLaunchIntentForPackage(edition.packageName)
+        pendingLaunchMissingOverlayCallback = onNeedOverlayPermission
+        _showLaunchIntro.value = true
 
+        val ctx = getApplication<Application>()
+        val prof = profile.value
+        val snap = telemetry.value
         viewModelScope.launch {
-            val snap = telemetry.value
-            val prof = profile.value
             val targetHz = NashNativeEngine.computeAdaptiveTargetHz(
                 mode = prof.targetHzMode,
                 currentTempC = snap.temperatureCelsius,
@@ -222,11 +246,23 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
                 smartAntiLag = prof.smartAntiLagEnabled
             )
             shizukuBridge.applyFreeFireProfile(
-                edition = edition,
+                edition = prof.selectedEdition,
                 brand = snap.brandType,
                 targetHz = targetHz,
                 mode = prof.targetHzMode,
                 renderScale = prof.renderScale
+            )
+            shizukuBridge.applyGfxDownscale(
+                edition = prof.selectedEdition,
+                blurLevel = prof.gfxBlurLevel,
+                renderScale = prof.renderScale
+            )
+            TouchScannerEngine.applySystemTouchSensitivity(
+                context = ctx,
+                edition = prof.selectedEdition,
+                sensX = prof.sensitivityX,
+                sensY = prof.sensitivityY,
+                touchSamplingBoost = prof.touchSamplingBoost
             )
             if (prof.dndEnabled && DndController.hasPolicyAccess(ctx)) {
                 DndController.setGamingDnd(ctx, true)
@@ -235,23 +271,91 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
                 FloatingHudService.start(ctx, startExpanded = false)
                 repository.updateProfile { it.copy(floatingHudEnabled = true) }
             }
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(launchIntent)
-            } else if (!Settings.canDrawOverlays(ctx)) {
-                onNeedOverlayPermission()
+        }
+    }
+
+    fun completeLaunchFreeFire() {
+        if (!_showLaunchIntro.value) return
+        _showLaunchIntro.value = false
+        val ctx = getApplication<Application>()
+        val edition = profile.value.selectedEdition
+        val launchIntent = ctx.packageManager.getLaunchIntentForPackage(edition.packageName)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(launchIntent)
+        } else if (!Settings.canDrawOverlays(ctx)) {
+            pendingLaunchMissingOverlayCallback?.invoke()
+        } else {
+            _actionBanner.value = "Chưa cài ${edition.displayName} trên máy"
+        }
+        pendingLaunchMissingOverlayCallback = null
+    }
+
+    fun cancelLaunchIntro() {
+        _showLaunchIntro.value = false
+        pendingLaunchMissingOverlayCallback = null
+    }
+
+    // ---- Nebula X/Y Hardware Scan & 5.00x Tuning ----
+
+    fun scanXyHardware() {
+        SoundFxEngine.playBoostEngage(profile.value.soundFxEnabled)
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val scan = TouchScannerEngine.scanDeviceXyGeometry(ctx)
+            val touchHz = telemetry.value.maxSupportedHz.roundToInt().coerceAtLeast(60)
+            repository.updateProfile {
+                it.copy(
+                    xyScanDone = true,
+                    scannedXdpi = scan.xdpi,
+                    scannedYdpi = scan.ydpi,
+                    scannedTouchHz = touchHz,
+                    sensitivityX = scan.recommendedX.coerceIn(0.50f, 5.00f),
+                    sensitivityY = scan.recommendedY.coerceIn(0.50f, 5.00f),
+                    touchCurveType = TouchCurveType.EXPONENTIAL
+                )
+            }
+            _actionBanner.value = String.format(
+                Locale.US,
+                "Scan XY: %.0f×%.0f DPI • Đề xuất X %.2f / Y %.2f",
+                scan.xdpi,
+                scan.ydpi,
+                scan.recommendedX,
+                scan.recommendedY
+            )
+        }
+    }
+
+    fun applyXyToSystem() {
+        SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        val ctx = getApplication<Application>()
+        val prof = profile.value
+        viewModelScope.launch {
+            val (ok, ptrSpeed) = TouchScannerEngine.applySystemTouchSensitivity(
+                context = ctx,
+                edition = prof.selectedEdition,
+                sensX = prof.sensitivityX,
+                sensY = prof.sensitivityY,
+                touchSamplingBoost = prof.touchSamplingBoost
+            )
+            _actionBanner.value = if (ok) {
+                "Đã áp dụng XY (${String.format(Locale.US, "%.2f", prof.sensitivityX)} / ${
+                    String.format(Locale.US, "%.2f", prof.sensitivityY)
+                }) • Ptr $ptrSpeed (Shizuku)"
             } else {
-                _actionBanner.value = "Chưa cài ${edition.displayName} trên máy"
+                "Đã lưu XY (Bật Shizuku để ghi Pointer Speed=$ptrSpeed)"
             }
         }
     }
 
     fun setSensitivityX(x: Float) {
-        viewModelScope.launch { repository.updateProfile { it.copy(sensitivityX = x) } }
+        val clamped = x.coerceIn(0.50f, 5.00f)
+        viewModelScope.launch { repository.updateProfile { it.copy(sensitivityX = clamped) } }
     }
 
     fun setSensitivityY(y: Float) {
-        viewModelScope.launch { repository.updateProfile { it.copy(sensitivityY = y) } }
+        val clamped = y.coerceIn(0.50f, 5.00f)
+        viewModelScope.launch { repository.updateProfile { it.copy(sensitivityY = clamped) } }
     }
 
     fun setTouchCurve(curve: TouchCurveType) {
@@ -266,9 +370,90 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
 
     fun applyTouchPreset(x: Float, y: Float, curve: TouchCurveType, label: String) {
         SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        val cx = x.coerceIn(0.50f, 5.00f)
+        val cy = y.coerceIn(0.50f, 5.00f)
         viewModelScope.launch {
-            repository.updateProfile { it.copy(sensitivityX = x, sensitivityY = y, touchCurveType = curve) }
-            _actionBanner.value = "$label (X:${String.format(Locale.US, "%.2f", x)} / Y:${String.format(Locale.US, "%.2f", y)})"
+            repository.updateProfile { it.copy(sensitivityX = cx, sensitivityY = cy, touchCurveType = curve) }
+            _actionBanner.value = "$label (X:${String.format(Locale.US, "%.2f", cx)} / Y:${String.format(Locale.US, "%.2f", cy)})"
+        }
+    }
+
+    // ---- Trigger Target & Key Mode ----
+
+    fun setTriggerEnabled(enabled: Boolean) {
+        SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        if (!enabled) TriggerKeyController.stopSpam()
+        viewModelScope.launch {
+            repository.updateProfile { it.copy(triggerEnabled = enabled) }
+        }
+        _actionBanner.value = if (enabled) "Đã bật Trigger Target (Kéo nút T1 trên Overlay)" else "Đã tắt Trigger Target"
+    }
+
+    fun setTriggerCps(cps: Int) {
+        val clamped = cps.coerceIn(1, 25)
+        TriggerKeyController.targetCps = clamped
+        viewModelScope.launch {
+            repository.updateProfile { it.copy(triggerCps = clamped) }
+        }
+    }
+
+    fun toggleTriggerSpam() {
+        SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        val ctx = getApplication<Application>()
+        if (!TriggerKeyController.serviceConnected.value && !shizukuState.value.isUserServiceBound) {
+            _actionBanner.value = "Hãy bật Dịch vụ Trợ năng NASH DEV để spam mượt"
+            return
+        }
+        val active = TriggerKeyController.toggleSpam(ctx)
+        _actionBanner.value = if (active) "Đang spam T1 (${profile.value.triggerCps}/s)" else "Đã dừng spam T1"
+    }
+
+    fun setKeyModeEnabled(enabled: Boolean) {
+        SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        TriggerKeyController.keyModeEnabled = enabled
+        viewModelScope.launch {
+            repository.updateProfile { it.copy(keyModeEnabled = enabled) }
+        }
+        _actionBanner.value = if (enabled) "Đã bật Key Phím (${profile.value.keyBinding.label})" else "Đã tắt Key Phím"
+    }
+
+    fun setKeyBinding(binding: KeyTriggerBinding) {
+        SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        TriggerKeyController.activeBinding = binding
+        viewModelScope.launch {
+            repository.updateProfile { it.copy(keyBinding = binding) }
+        }
+    }
+
+    fun buildAccessibilityIntent(): Intent {
+        return TriggerKeyController.buildAccessibilitySettingsIntent()
+    }
+
+    // ---- GFX Blur & Scale ----
+
+    fun setGfxBlurLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        viewModelScope.launch {
+            repository.updateProfile { it.copy(gfxBlurLevel = clamped) }
+        }
+    }
+
+    fun applyGfxToGame() {
+        SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
+        val prof = profile.value
+        viewModelScope.launch {
+            val ok = shizukuBridge.applyGfxDownscale(
+                edition = prof.selectedEdition,
+                blurLevel = prof.gfxBlurLevel,
+                renderScale = prof.renderScale
+            )
+            val blurPct = (prof.gfxBlurLevel * 100).roundToInt()
+            val scalePct = (prof.renderScale * 100).roundToInt()
+            _actionBanner.value = if (ok) {
+                "Đã áp dụng GFX Blur $blurPct% • Scale $scalePct% (${prof.selectedEdition.shortCode})"
+            } else {
+                "Đã lưu GFX Blur $blurPct% (Cần Shizuku để ép xuống game)"
+            }
         }
     }
 
@@ -286,9 +471,12 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
                 smartAntiLag = prof.smartAntiLagEnabled
             )
             shizukuBridge.applyFreeFireProfile(prof.selectedEdition, snap.brandType, targetHz, prof.targetHzMode, scale)
+            shizukuBridge.applyGfxDownscale(prof.selectedEdition, prof.gfxBlurLevel, scale)
             _actionBanner.value = "Render Scale ${(scale * 100).toInt()}%"
         }
     }
+
+    // ---- Crosshair ----
 
     fun setCrosshairEnabled(enabled: Boolean) {
         SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)
@@ -308,6 +496,8 @@ class GameModeViewModel(application: Application) : AndroidViewModel(application
     fun setCrosshairSize(sizeDp: Int) {
         viewModelScope.launch { repository.updateProfile { it.copy(crosshairSizeDp = sizeDp) } }
     }
+
+    // ---- Screen Recorder ----
 
     fun setRecordTargetFps(fps: Int) {
         SoundFxEngine.playTacticalClick(profile.value.soundFxEnabled)

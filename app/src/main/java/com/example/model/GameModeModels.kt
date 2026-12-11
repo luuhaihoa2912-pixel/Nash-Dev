@@ -51,6 +51,12 @@ enum class CrosshairColorPreset(val label: String, val argb: Long) {
     YELLOW("Vàng", 0xFFFFD600)
 }
 
+enum class KeyTriggerBinding(val label: String) {
+    VOLUME_UP("Phím Vol+"),
+    VOLUME_DOWN("Phím Vol-"),
+    FLOATING_KEY("Nút K1 Nổi")
+}
+
 enum class ShizukuAuthStatus(val label: String, val badge: String) {
     NOT_INSTALLED("Chưa cài Shizuku", "CHƯA CÀI"),
     SERVICE_STOPPED("Shizuku chưa chạy", "CHƯA BẬT"),
@@ -101,15 +107,26 @@ data class TuningProfile(
     val smartAntiLagEnabled: Boolean = true,
     val thermalCeilingC: Float = 41.5f,
     val dndEnabled: Boolean = false,
-    val sensitivityX: Float = 1.30f,
-    val sensitivityY: Float = 1.45f,
+    val sensitivityX: Float = 1.85f,
+    val sensitivityY: Float = 2.45f,
     val touchCurveType: TouchCurveType = TouchCurveType.EXPONENTIAL,
     val touchSamplingBoost: Boolean = true,
+    val xyScanDone: Boolean = false,
+    val scannedXdpi: Float = 0f,
+    val scannedYdpi: Float = 0f,
+    val scannedTouchHz: Int = 0,
+    val gfxBlurLevel: Float = 0.35f,
     val renderScale: Float = 0.85f,
     val crosshairEnabled: Boolean = false,
     val crosshairStyle: CrosshairStyle = CrosshairStyle.CROSS,
     val crosshairColor: CrosshairColorPreset = CrosshairColorPreset.CYAN,
     val crosshairSizeDp: Int = 18,
+    val triggerEnabled: Boolean = false,
+    val triggerCps: Int = 12,
+    val triggerNormX: Float = 0.78f,
+    val triggerNormY: Float = 0.72f,
+    val keyModeEnabled: Boolean = false,
+    val keyBinding: KeyTriggerBinding = KeyTriggerBinding.VOLUME_UP,
     val recordTargetFps: Int = 60,
     val recordBitrateMbps: Int = 14,
     val recordResolution: RecordResolution = RecordResolution.FHD_1080P,

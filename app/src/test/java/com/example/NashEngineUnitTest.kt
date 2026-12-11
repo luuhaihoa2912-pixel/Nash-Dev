@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.engine.NashNativeEngine
+import com.example.engine.TouchScannerEngine
 import com.example.model.FreeFireEdition
 import com.example.model.RefreshRateMode
 import com.example.model.TouchCurveType
@@ -33,10 +34,17 @@ class NashEngineUnitTest {
     }
 
     @Test
-    fun `xy sensitivity scaling respects independent axes and curves`() {
-        val xDelta = NashNativeEngine.scaleTouchDelta(12f, 1.8f, TouchCurveType.EXPONENTIAL)
-        val yDelta = NashNativeEngine.scaleTouchDelta(12f, 0.9f, TouchCurveType.SNIPER)
-        assertTrue(xDelta > yDelta)
+    fun `xy sensitivity scaling respects independent axes up to 5_00x`() {
+        val maxDelta = NashNativeEngine.scaleTouchDelta(12f, 5.00f, TouchCurveType.EXPONENTIAL)
+        val sniperDelta = NashNativeEngine.scaleTouchDelta(12f, 0.90f, TouchCurveType.SNIPER)
+        assertTrue(maxDelta > sniperDelta)
+    }
+
+    @Test
+    fun `touch scanner maps 0_50x to -2 and 5_00x to 7 pointer speed`() {
+        assertEquals(-2, TouchScannerEngine.mapSensitivityToPointerSpeed(0.50f, 0.50f))
+        assertEquals(7, TouchScannerEngine.mapSensitivityToPointerSpeed(5.00f, 5.00f))
+        assertEquals(7, TouchScannerEngine.mapSensitivityToPointerSpeed(9.99f, 9.99f))
     }
 
     @Test
