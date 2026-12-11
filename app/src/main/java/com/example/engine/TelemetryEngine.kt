@@ -21,26 +21,35 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 import kotlin.math.roundToInt
 
 /**
- * Shared real-time telemetry bus measuring live Choreographer FPS,
- * thermal zones / battery temp, RAM availability, and Vivo/Samsung display Hz.
+ * Lightweight, allocation-free telemetry bus measuring live Choreographer FPS,
+ * SoC/Battery temperature, RAM, display Hz, battery %, and TCP ping latency.
  */
 object TelemetryBus {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _snapshot = MutableStateFlow(TelemetrySnapshot())
     val snapshot: StateFlow<TelemetrySnapshot> = _snapshot.asStateFlow()
 
-    private val frameTimesWindow = ArrayDeque<Float>(120)
+    private const val WINDOW_CAP = 48
+    private val frameDeltas = FloatArray(WINDOW_CAP)
+    private var frameCount = 0
+    private var writeIndex = 0
     private var lastFrameNs = 0L
+
+    @Volatile
     private var isMonitoring = false
     private var sensorJob: Job? = null
+    private var lastPingCheckMs = 0L
+    private var cachedPingMs = -1
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -48,11 +57,10 @@ object TelemetryBus {
             if (lastFrameNs != 0L) {
                 val deltaMs = (frameTimeNanos - lastFrameNs) / 1_000_000f
                 if (deltaMs in 2f..250f) {
-                    synchronized(frameTimesWindow) {
-                        if (frameTimesWindow.size >= 90) {
-                            frameTimesWindow.removeFirst()
-                        }
-                        frameTimesWindow.addLast(deltaMs)
+                    synchronized(frameDeltas) {
+                        frameDeltas[writeIndex] = deltaMs
+                        writeIndex = (writeIndex + 1) % WINDOW_CAP
+                        if (frameCount < WINDOW_CAP) frameCount++
                     }
                 }
             }
@@ -71,44 +79,69 @@ object TelemetryBus {
         sensorJob?.cancel()
         sensorJob = scope.launch {
             val brand = detectBrand()
-            val modelName = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL}"
+            val modelName = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL}".trim()
             while (isActive && isMonitoring) {
                 val displayMetrics = readDisplayRates(appContext)
-                val tempC = readDeviceTemperatureC(appContext)
+                val (tempC, batteryPct) = readBatteryAndThermal(appContext)
                 val thermalLevel = readThermalLevel(appContext, tempC)
                 val ramStats = readMemoryStats(appContext)
                 val fpsMetrics = computeFpsMetrics(displayMetrics.first)
 
-                _snapshot.update { prev ->
-                    val nextHistory = (prev.fpsHistory.drop(1) + fpsMetrics.first)
-                    prev.copy(
-                        currentFps = fpsMetrics.first,
-                        onePercentLowFps = fpsMetrics.second,
-                        frameTimeMs = fpsMetrics.third,
-                        jitterMs = computeJitterMs(),
-                        fpsHistory = nextHistory,
-                        temperatureCelsius = tempC,
-                        thermalStatus = thermalLevel,
-                        activeRefreshRateHz = displayMetrics.first,
-                        maxSupportedHz = displayMetrics.second,
-                        supportedRefreshRates = displayMetrics.third,
-                        availableRamMb = ramStats.first,
-                        totalRamMb = ramStats.second,
-                        cpuLoadPercent = estimateCpuPressure(ramStats.first, ramStats.second, tempC),
-                        brandType = brand,
-                        deviceModel = modelName,
-                        nativeCppLoaded = NashNativeEngine.isNativeLoaded
-                    )
+                val now = System.currentTimeMillis()
+                if (now - lastPingCheckMs >= 4500L || cachedPingMs < 0) {
+                    lastPingCheckMs = now
+                    cachedPingMs = measurePingMs()
                 }
-                delay(750L)
+
+                _snapshot.value = TelemetrySnapshot(
+                    currentFps = fpsMetrics.first,
+                    onePercentLowFps = fpsMetrics.second,
+                    frameTimeMs = fpsMetrics.third,
+                    temperatureCelsius = tempC,
+                    thermalStatus = thermalLevel,
+                    activeRefreshRateHz = displayMetrics.first,
+                    maxSupportedHz = displayMetrics.second,
+                    availableRamMb = ramStats.first,
+                    totalRamMb = ramStats.second,
+                    batteryPercent = batteryPct,
+                    pingMs = cachedPingMs,
+                    brandType = brand,
+                    deviceModel = modelName,
+                    nativeCppLoaded = NashNativeEngine.isNativeLoaded
+                )
+                delay(1200L)
             }
         }
+    }
+
+    suspend fun refreshPingNow(): Int = withContext(Dispatchers.IO) {
+        val ms = measurePingMs()
+        cachedPingMs = ms
+        lastPingCheckMs = System.currentTimeMillis()
+        _snapshot.value = _snapshot.value.copy(pingMs = ms)
+        ms
     }
 
     fun stop() {
         isMonitoring = false
         sensorJob?.cancel()
         sensorJob = null
+    }
+
+    private fun measurePingMs(): Int {
+        val endpoints = listOf("1.1.1.1" to 53, "8.8.8.8" to 53)
+        for ((host, port) in endpoints) {
+            val measured = runCatching {
+                val socket = Socket()
+                val startNs = System.nanoTime()
+                socket.connect(InetSocketAddress(host, port), 850)
+                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt()
+                socket.close()
+                elapsedMs.coerceIn(1, 999)
+            }.getOrNull()
+            if (measured != null) return measured
+        }
+        return -1
     }
 
     private fun detectBrand(): DeviceBrandType {
@@ -123,54 +156,48 @@ object TelemetryBus {
         }
     }
 
-    private fun readDisplayRates(context: Context): Triple<Float, Float, List<Float>> {
+    private fun readDisplayRates(context: Context): Pair<Float, Float> {
         val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val activeHz = display?.refreshRate ?: 60f
-        val modes = display?.supportedModes
-            ?.map { it.refreshRate.roundToInt().toFloat() }
-            ?.distinct()
-            ?.sorted()
-            ?: listOf(60f)
-        val maxHz = modes.maxOrNull()?.coerceAtLeast(60f) ?: activeHz
-        return Triple(activeHz, maxHz, modes)
+        val maxHz = display?.supportedModes
+            ?.maxOfOrNull { it.refreshRate.roundToInt().toFloat() }
+            ?.coerceAtLeast(60f)
+            ?: activeHz
+        return activeHz to maxHz
     }
 
-    private fun readDeviceTemperatureC(context: Context): Float {
-        // 1. Try readable thermal zones (CPU/SoC/Skin) first
-        val thermalTemps = mutableListOf<Float>()
+    private fun readBatteryAndThermal(context: Context): Pair<Float, Int> {
+        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val batteryPct = if (level >= 0 && scale > 0) ((level * 100f) / scale).roundToInt() else 100
+        val battDeciC = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
+        val battTempC = (battDeciC / 10f).coerceIn(20f, 70f)
+
+        var maxThermal = 0f
         runCatching {
             val thermalDir = File("/sys/class/thermal")
             if (thermalDir.exists() && thermalDir.canRead()) {
-                thermalDir.listFiles()?.filter { it.name.startsWith("thermal_zone") }?.forEach { zone ->
+                thermalDir.listFiles()?.forEach { zone ->
+                    if (!zone.name.startsWith("thermal_zone")) return@forEach
                     val typeFile = File(zone, "type")
                     val tempFile = File(zone, "temp")
-                    if (tempFile.canRead()) {
-                        val typeName = if (typeFile.canRead()) typeFile.readText().lowercase() else ""
-                        if (typeName.contains("cpu") || typeName.contains("soc") ||
-                            typeName.contains("tsens") || typeName.contains("skin") ||
-                            typeName.contains("ap") || typeName.isBlank()
-                        ) {
-                            val raw = tempFile.readText().trim().toFloatOrNull()
-                            if (raw != null && raw > 0f) {
-                                val celsius = if (raw > 1000f) raw / 1000f else if (raw > 150f) raw / 10f else raw
-                                if (celsius in 15f..95f) {
-                                    thermalTemps.add(celsius)
-                                }
-                            }
-                        }
+                    if (!tempFile.canRead()) return@forEach
+                    val typeName = if (typeFile.canRead()) typeFile.readText().lowercase() else ""
+                    if (typeName.contains("cpu") || typeName.contains("soc") ||
+                        typeName.contains("tsens") || typeName.contains("skin") ||
+                        typeName.contains("ap") || typeName.isBlank()
+                    ) {
+                        val raw = tempFile.readText().trim().toFloatOrNull() ?: return@forEach
+                        val c = if (raw > 1000f) raw / 1000f else if (raw > 150f) raw / 10f else raw
+                        if (c in 15f..95f && c > maxThermal) maxThermal = c
                     }
                 }
             }
         }
-        if (thermalTemps.isNotEmpty()) {
-            return (thermalTemps.maxOrNull() ?: 35f)
-        }
-
-        // 2. Reliable BatteryManager temperature fallback
-        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val deciCelsius = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 345) ?: 345
-        return (deciCelsius / 10f).coerceIn(20f, 70f)
+        val finalTemp = if (maxThermal > 0f) maxThermal else battTempC
+        return finalTemp to batteryPct.coerceIn(0, 100)
     }
 
     private fun readThermalLevel(context: Context, tempC: Float): ThermalStatusLevel {
@@ -197,31 +224,24 @@ object TelemetryBus {
     }
 
     private fun computeFpsMetrics(activeHz: Float): Triple<Int, Int, Float> {
-        val snapshot = synchronized(frameTimesWindow) { frameTimesWindow.toList() }
-        if (snapshot.isEmpty()) {
-            val baseFps = activeHz.roundToInt().coerceIn(30, 120)
-            return Triple(baseFps, (baseFps - 2).coerceAtLeast(1), 1000f / baseFps)
-        }
-        val avgMs = snapshot.average().toFloat().coerceAtLeast(4f)
         val maxCap = activeHz.roundToInt().coerceIn(60, 120)
+        var count = 0
+        var sumMs = 0f
+        var maxDeltaMs = 0f
+        synchronized(frameDeltas) {
+            count = frameCount
+            for (i in 0 until count) {
+                val d = frameDeltas[i]
+                sumMs += d
+                if (d > maxDeltaMs) maxDeltaMs = d
+            }
+        }
+        if (count == 0) {
+            return Triple(maxCap, (maxCap - 2).coerceAtLeast(1), 1000f / maxCap)
+        }
+        val avgMs = (sumMs / count).coerceAtLeast(4f)
         val fps = (1000f / avgMs).roundToInt().coerceIn(1, maxCap)
-        val sortedSlow = snapshot.sortedDescending()
-        val p99Index = (sortedSlow.size * 0.05f).toInt().coerceIn(0, sortedSlow.lastIndex)
-        val lowFps = (1000f / sortedSlow[p99Index].coerceAtLeast(4f)).roundToInt().coerceIn(1, fps)
+        val lowFps = (1000f / maxDeltaMs.coerceAtLeast(avgMs)).roundToInt().coerceIn(1, fps)
         return Triple(fps, lowFps, avgMs)
-    }
-
-    private fun computeJitterMs(): Float {
-        val snapshot = synchronized(frameTimesWindow) { frameTimesWindow.toList() }
-        if (snapshot.size < 4) return 0.5f
-        val avg = snapshot.average().toFloat()
-        val avgDiff = snapshot.map { kotlin.math.abs(it - avg) }.average().toFloat()
-        return (avgDiff * 10f).roundToInt() / 10f
-    }
-
-    private fun estimateCpuPressure(availMb: Long, totalMb: Long, tempC: Float): Int {
-        val ramUsedPct = ((totalMb - availMb).toFloat() / totalMb.toFloat()) * 100f
-        val thermalPressure = ((tempC - 28f) * 2.2f).coerceIn(0f, 35f)
-        return (ramUsedPct * 0.65f + thermalPressure).roundToInt().coerceIn(12, 98)
     }
 }

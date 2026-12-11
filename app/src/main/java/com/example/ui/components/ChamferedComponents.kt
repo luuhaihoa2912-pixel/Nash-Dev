@@ -14,16 +14,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.GenericShape
+import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.testTag
@@ -35,77 +32,26 @@ import com.example.ui.theme.SlateText
 import com.example.ui.theme.TacticalGridLine
 import com.example.ui.theme.TacticalGunmetal
 
-/**
- * Angular chamfered block shape ("khối vuông vát gạch các góc")
- * cutting diagonal 45-degree corners for modern gaming hardware HUD aesthetic.
- */
-fun chamferedShape(
-    topLeftCut: Dp = 14.dp,
-    topRightCut: Dp = 4.dp,
-    bottomRightCut: Dp = 14.dp,
-    bottomLeftCut: Dp = 4.dp
-): Shape = GenericShape { size, _ ->
-    val density = size.width.coerceAtLeast(1f)
-    val tl = (topLeftCut.value * 2.6f).coerceAtMost(density * 0.25f)
-    val tr = (topRightCut.value * 2.6f).coerceAtMost(density * 0.25f)
-    val br = (bottomRightCut.value * 2.6f).coerceAtMost(density * 0.25f)
-    val bl = (bottomLeftCut.value * 2.6f).coerceAtMost(density * 0.25f)
-
-    moveTo(tl, 0f)
-    lineTo(size.width - tr, 0f)
-    lineTo(size.width, tr)
-    lineTo(size.width, size.height - br)
-    lineTo(size.width - br, size.height)
-    lineTo(bl, size.height)
-    lineTo(0f, size.height - bl)
-    lineTo(0f, tl)
-    close()
-}
+// Cached hardware-accelerated shapes (zero allocation per recomposition)
+val CardCutShape: Shape = CutCornerShape(topStart = 14.dp, topEnd = 4.dp, bottomEnd = 14.dp, bottomStart = 4.dp)
+val ButtonCutShape: Shape = CutCornerShape(topStart = 10.dp, topEnd = 3.dp, bottomEnd = 10.dp, bottomStart = 3.dp)
+val ChipCutShape: Shape = CutCornerShape(topStart = 8.dp, topEnd = 2.dp, bottomEnd = 8.dp, bottomStart = 2.dp)
+val BadgeCutShape: Shape = CutCornerShape(topStart = 6.dp, topEnd = 2.dp, bottomEnd = 6.dp, bottomStart = 2.dp)
 
 @Composable
 fun ChamferedTacticalCard(
     modifier: Modifier = Modifier,
     accentColor: Color = CyberCyan,
     surfaceColor: Color = TacticalGunmetal,
-    topLeftCut: Dp = 14.dp,
-    bottomRightCut: Dp = 14.dp,
-    contentPadding: Dp = 16.dp,
+    contentPadding: Dp = 14.dp,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val shape = chamferedShape(
-        topLeftCut = topLeftCut,
-        topRightCut = 4.dp,
-        bottomRightCut = bottomRightCut,
-        bottomLeftCut = 4.dp
-    )
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(
-                brush = Brush.linearGradient(
-                    colors = listOf(surfaceColor, ElevatedCarbon.copy(alpha = 0.92f))
-                )
-            )
-            .border(width = 1.dp, color = accentColor.copy(alpha = 0.35f), shape = shape)
-            .drawWithContent {
-                drawContent()
-                val notchLen = 14.dp.toPx()
-                val stroke = 2.dp.toPx()
-                // Glowing corner tactical accent brackets
-                drawLine(
-                    color = accentColor,
-                    start = Offset(0f, notchLen + 8f),
-                    end = Offset(0f, notchLen * 1.9f),
-                    strokeWidth = stroke
-                )
-                drawLine(
-                    color = accentColor,
-                    start = Offset(size.width - notchLen * 1.9f, size.height - 1f),
-                    end = Offset(size.width - notchLen * 0.7f, size.height - 1f),
-                    strokeWidth = stroke
-                )
-            }
+            .clip(CardCutShape)
+            .background(surfaceColor)
+            .border(width = 1.dp, color = accentColor.copy(alpha = 0.32f), shape = CardCutShape)
             .padding(contentPadding),
         content = content
     )
@@ -114,9 +60,8 @@ fun ChamferedTacticalCard(
 @Composable
 fun SectionHeaderRow(
     title: String,
-    subtitle: String,
     accentColor: Color = CyberCyan,
-    icon: @Composable () -> Unit,
+    icon: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     Row(
@@ -128,33 +73,24 @@ fun SectionHeaderRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f)
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(chamferedShape(topLeftCut = 6.dp, bottomRightCut = 6.dp))
-                    .background(accentColor.copy(alpha = 0.14f))
-                    .border(
-                        1.dp,
-                        accentColor.copy(alpha = 0.45f),
-                        chamferedShape(topLeftCut = 6.dp, bottomRightCut = 6.dp)
-                    )
-                    .padding(8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                icon()
+            if (icon != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(BadgeCutShape)
+                        .background(accentColor.copy(alpha = 0.14f))
+                        .border(1.dp, accentColor.copy(alpha = 0.4f), BadgeCutShape)
+                        .padding(7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    icon()
+                }
+                Spacer(modifier = Modifier.width(10.dp))
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SlateText
-                )
-            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
         }
         if (trailing != null) {
             Spacer(modifier = Modifier.width(8.dp))
@@ -174,7 +110,6 @@ fun TacticalActionButton(
     icon: (@Composable () -> Unit)? = null,
     onClick: () -> Unit
 ) {
-    val shape = chamferedShape(topLeftCut = 10.dp, topRightCut = 3.dp, bottomRightCut = 10.dp, bottomLeftCut = 3.dp)
     val bgColor = when {
         !enabled -> TacticalGridLine.copy(alpha = 0.4f)
         filled -> accentColor.copy(alpha = 0.22f)
@@ -186,23 +121,24 @@ fun TacticalActionButton(
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
-            .clip(shape)
+            .clip(ButtonCutShape)
             .background(bgColor)
-            .border(1.2.dp, borderColor, shape)
+            .border(1.2.dp, borderColor, ButtonCutShape)
             .clickable(enabled = enabled, onClick = onClick)
             .testTag(testTagName)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
         if (icon != null) {
             icon()
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
         }
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            color = textColor
+            color = textColor,
+            maxLines = 1
         )
     }
 }
@@ -213,19 +149,19 @@ fun TacticalBadge(
     color: Color,
     modifier: Modifier = Modifier
 ) {
-    val shape = chamferedShape(topLeftCut = 6.dp, topRightCut = 2.dp, bottomRightCut = 6.dp, bottomLeftCut = 2.dp)
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(color.copy(alpha = 0.16f))
-            .border(1.dp, color.copy(alpha = 0.65f), shape)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .clip(BadgeCutShape)
+            .background(color.copy(alpha = 0.15f))
+            .border(1.dp, color.copy(alpha = 0.55f), BadgeCutShape)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            color = color
+            color = color,
+            maxLines = 1
         )
     }
 }
@@ -238,33 +174,34 @@ fun TacticalMetricTile(
     accentColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val shape = chamferedShape(topLeftCut = 10.dp, topRightCut = 2.dp, bottomRightCut = 10.dp, bottomLeftCut = 2.dp)
     Column(
         modifier = modifier
-            .clip(shape)
+            .clip(ChipCutShape)
             .background(ElevatedCarbon)
-            .border(1.dp, accentColor.copy(alpha = 0.35f), shape)
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .border(1.dp, accentColor.copy(alpha = 0.30f), ChipCutShape)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = SlateText
+            color = SlateText,
+            maxLines = 1
         )
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
                 text = value,
-                style = MaterialTheme.typography.headlineMedium,
-                color = accentColor
+                style = MaterialTheme.typography.titleMedium,
+                color = accentColor,
+                maxLines = 1
             )
             if (unit.isNotEmpty()) {
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(3.dp))
                 Text(
                     text = unit,
                     style = MaterialTheme.typography.labelSmall,
                     color = SlateText,
-                    modifier = Modifier.padding(bottom = 3.dp)
+                    maxLines = 1
                 )
             }
         }

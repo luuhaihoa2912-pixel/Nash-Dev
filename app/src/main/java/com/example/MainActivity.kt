@@ -13,15 +13,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,7 +27,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,35 +37,35 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.DndController
 import com.example.ui.GameModeViewModel
+import com.example.ui.components.BadgeCutShape
+import com.example.ui.components.ButtonCutShape
 import com.example.ui.components.CrosshairXYIcon
 import com.example.ui.components.FpsGaugeIcon
 import com.example.ui.components.NashCrestIcon
 import com.example.ui.components.SoundWaveIcon
 import com.example.ui.components.TacticalBadge
 import com.example.ui.components.ZeroLagCamIcon
-import com.example.ui.components.chamferedShape
-import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.IntroBannerScreen
-import com.example.ui.screens.PrecisionGfxScreen
-import com.example.ui.screens.RecorderVaultScreen
+import com.example.ui.screens.AimControlScreen
+import com.example.ui.screens.GameSpaceScreen
+import com.example.ui.screens.LabRecorderScreen
 import com.example.ui.theme.CrimsonOverdrive
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.ElevatedCarbon
@@ -84,7 +77,6 @@ import com.example.ui.theme.TacticalGridLine
 import com.example.ui.theme.TacticalGunmetal
 import com.example.ui.theme.ThermalAmber
 import kotlinx.coroutines.delay
-import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,28 +95,38 @@ fun NashDevAppRoot(
     viewModel: GameModeViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
     val profile by viewModel.profile.collectAsStateWithLifecycle()
-    val showIntro by viewModel.showIntro.collectAsStateWithLifecycle()
+    val editions by viewModel.freeFireEditions.collectAsStateWithLifecycle()
     val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
     val isBoosting by viewModel.isBoosting.collectAsStateWithLifecycle()
     val lastBoostReport by viewModel.lastBoostReport.collectAsStateWithLifecycle()
     val floatingHudRunning by viewModel.floatingHudRunning.collectAsStateWithLifecycle()
     val recorderState by viewModel.recorderState.collectAsStateWithLifecycle()
-    val installedGames by viewModel.installedGames.collectAsStateWithLifecycle()
     val recordedClips by viewModel.recordedClips.collectAsStateWithLifecycle()
     val actionBanner by viewModel.actionBanner.collectAsStateWithLifecycle()
 
-    // Auto-dismiss transient action banner
+    // Auto-refresh Shizuku IPC & Free Fire install status whenever returning from Settings / Shizuku app
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onResumeRefresh()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(actionBanner) {
         if (actionBanner != null) {
-            delay(3600L)
+            delay(2600L)
             viewModel.clearBanner()
         }
     }
 
-    // Permission & system intent launchers
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
@@ -139,6 +141,14 @@ fun NashDevAppRoot(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         viewModel.toggleFloatingHud {}
+    }
+
+    val dndPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (DndController.hasPolicyAccess(context)) {
+            viewModel.toggleDnd {}
+        }
     }
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
@@ -162,215 +172,159 @@ fun NashDevAppRoot(
         }
     }
 
-    fun launchScreenRecordingFlow() {
-        ensureNotificationPermissionIfNeeded()
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
-    }
-
-    // Predictive back handling for secondary tabs
-    BackHandler(enabled = !showIntro && activeTab != 0) {
+    BackHandler(enabled = activeTab != 0) {
         viewModel.selectTab(0)
     }
 
-    AnimatedContent(
-        targetState = showIntro,
-        transitionSpec = { fadeIn() togetherWith fadeOut() },
-        label = "introToMain"
-    ) { isIntro ->
-        if (isIntro) {
-            IntroBannerScreen(
-                telemetry = telemetry,
-                soundEnabled = profile.soundFxEnabled,
-                onContinue = { viewModel.dismissIntro() }
-            )
-        } else {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianVoid)
+    ) {
+        Scaffold(
+            containerColor = ObsidianVoid,
+            topBar = {
+                NashTopCommandBar(
+                    fps = telemetry.currentFps,
+                    tempC = telemetry.temperatureCelsius,
+                    soundEnabled = profile.soundFxEnabled,
+                    isRecording = recorderState.isRecording,
+                    onToggleSound = { viewModel.toggleSoundFx() }
+                )
+            },
+            bottomBar = {
+                NashTacticalBottomBar(
+                    activeTab = activeTab,
+                    isRecording = recorderState.isRecording,
+                    onSelectTab = { viewModel.selectTab(it) }
+                )
+            }
+        ) { innerPadding ->
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(ObsidianVoid)
+                    .padding(innerPadding),
+                contentAlignment = Alignment.TopCenter
             ) {
-                // Tactical grid + GFX Blur backdrop responding live to user's GFX Blur slider
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .then(
-                            if (profile.gfxBlurEnabled) {
-                                Modifier.blur(profile.gfxBlurIntensity.dp)
-                            } else {
-                                Modifier
-                            }
-                        )
+                        .widthIn(max = 760.dp)
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_nash_hero_banner_1796975827606),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .alpha(0.14f)
-                    )
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val step = 42.dp.toPx()
-                        var x = 0f
-                        while (x < size.width) {
-                            drawLine(
-                                TacticalGridLine.copy(alpha = 0.25f),
-                                Offset(x, 0f),
-                                Offset(x, size.height),
-                                1f
-                            )
-                            x += step
-                        }
-                        var y = 0f
-                        while (y < size.height) {
-                            drawLine(
-                                TacticalGridLine.copy(alpha = 0.25f),
-                                Offset(0f, y),
-                                Offset(size.width, y),
-                                1f
-                            )
-                            y += step
-                        }
-                    }
-                }
-
-                Scaffold(
-                    containerColor = androidx.compose.ui.graphics.Color.Transparent,
-                    topBar = {
-                        NashTopCommandBar(
-                            fps = telemetry.currentFps,
-                            tempC = telemetry.temperatureCelsius,
-                            soundEnabled = profile.soundFxEnabled,
-                            isRecording = recorderState.isRecording,
-                            onToggleSound = { viewModel.toggleSoundFx() }
-                        )
-                    },
-                    bottomBar = {
-                        NashTacticalBottomBar(
-                            activeTab = activeTab,
-                            isRecording = recorderState.isRecording,
-                            onSelectTab = { viewModel.selectTab(it) }
-                        )
-                    }
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding),
-                        contentAlignment = Alignment.TopCenter
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .widthIn(max = 760.dp)
-                        ) {
-                            when (activeTab) {
-                                0 -> DashboardScreen(
-                                    telemetry = telemetry,
-                                    shizukuState = shizukuState,
-                                    profile = profile,
-                                    isBoosting = isBoosting,
-                                    lastBoostReport = lastBoostReport,
-                                    floatingHudRunning = floatingHudRunning,
-                                    onRequestShizukuAuth = { viewModel.requestShizukuAuth() },
-                                    onRefreshShizuku = { viewModel.refreshShizuku() },
-                                    onSelectRefreshMode = { viewModel.selectRefreshRateMode(it) },
-                                    onToggleSmartAntiLag = { viewModel.setSmartAntiLag(it) },
-                                    onChangeThermalCeiling = { viewModel.setThermalCeiling(it) },
-                                    onTriggerTurboBoost = { viewModel.triggerTurboBoost() },
-                                    onToggleFloatingHud = {
-                                        ensureNotificationPermissionIfNeeded()
-                                        viewModel.toggleFloatingHud {
-                                            overlayPermLauncher.launch(viewModel.buildOverlayPermissionIntent())
-                                        }
-                                    }
-                                )
-
-                                1 -> PrecisionGfxScreen(
-                                    profile = profile,
-                                    onChangeSensX = { viewModel.setSensitivityX(it) },
-                                    onChangeSensY = { viewModel.setSensitivityY(it) },
-                                    onSelectCurve = { viewModel.setTouchCurve(it) },
-                                    onToggleTouchSampling = { viewModel.setTouchSamplingBoost(it) },
-                                    onApplyTouchPreset = { x, y, curve, label ->
-                                        viewModel.applyTouchPreset(x, y, curve, label)
-                                    },
-                                    onToggleGfxBlur = { viewModel.setGfxBlurEnabled(it) },
-                                    onChangeBlurIntensity = { viewModel.setGfxBlurIntensity(it) },
-                                    onSelectRenderScale = { viewModel.setRenderScale(it) },
-                                    onToggleTextureLod = { viewModel.setTextureLodBalanced(it) }
-                                )
-
-                                else -> RecorderVaultScreen(
-                                    telemetry = telemetry,
-                                    profile = profile,
-                                    recorderState = recorderState,
-                                    installedGames = installedGames,
-                                    recordedClips = recordedClips,
-                                    onSelectRecordFps = { viewModel.setRecordTargetFps(it) },
-                                    onChangeBitrate = { viewModel.setRecordBitrate(it) },
-                                    onSelectResolution = { viewModel.setRecordResolution(it) },
-                                    onToggleMicAudio = { enable ->
-                                        if (enable) {
-                                            val micGranted = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.RECORD_AUDIO
-                                            ) == PackageManager.PERMISSION_GRANTED
-                                            if (micGranted) {
-                                                viewModel.setRecordMicAudio(true)
-                                            } else {
-                                                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                            }
-                                        } else {
-                                            viewModel.setRecordMicAudio(false)
-                                        }
-                                    },
-                                    onStartRecordingClick = { launchScreenRecordingFlow() },
-                                    onStopRecordingClick = { viewModel.stopMediaProjectionRecording() },
-                                    onTogglePinGame = { viewModel.toggleGamePin(it) },
-                                    onLaunchGame = { pkg, name ->
-                                        ensureNotificationPermissionIfNeeded()
-                                        viewModel.launchGameWithOptimization(pkg, name)
-                                    }
-                                )
-                            }
-
-                            // Floating Action Status Banner
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = actionBanner != null,
-                                enter = slideInVertically { -it } + fadeIn(),
-                                exit = slideOutVertically { -it } + fadeOut(),
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                            ) {
-                                val shape = chamferedShape(topLeftCut = 10.dp, bottomRightCut = 10.dp)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(shape)
-                                        .background(TacticalGunmetal.copy(alpha = 0.96f))
-                                        .border(1.dp, CyberCyan, shape)
-                                        .clickable { viewModel.clearBanner() }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = actionBanner.orEmpty(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CyberCyan,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "OK",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = ThermalAmber
-                                    )
+                    when (activeTab) {
+                        0 -> GameSpaceScreen(
+                            telemetry = telemetry,
+                            shizukuState = shizukuState,
+                            profile = profile,
+                            editions = editions,
+                            isBoosting = isBoosting,
+                            lastBoostReport = lastBoostReport,
+                            floatingHudRunning = floatingHudRunning,
+                            onSelectEdition = { viewModel.selectEdition(it) },
+                            onLaunchFreeFire = {
+                                ensureNotificationPermissionIfNeeded()
+                                viewModel.launchFreeFire {
+                                    overlayPermLauncher.launch(viewModel.buildOverlayPermissionIntent())
                                 }
-                            }
+                            },
+                            onToggleFloatingHud = {
+                                ensureNotificationPermissionIfNeeded()
+                                viewModel.toggleFloatingHud {
+                                    overlayPermLauncher.launch(viewModel.buildOverlayPermissionIntent())
+                                }
+                            },
+                            onSelectRefreshMode = { viewModel.selectRefreshRateMode(it) },
+                            onToggleSmartAntiLag = { viewModel.setSmartAntiLag(it) },
+                            onChangeThermalCeiling = { viewModel.setThermalCeiling(it) },
+                            onToggleDnd = {
+                                viewModel.toggleDnd {
+                                    dndPermLauncher.launch(DndController.buildPolicyAccessIntent())
+                                }
+                            },
+                            onShizukuPrimaryAction = { viewModel.handleShizukuAction() },
+                            onRefreshShizuku = { viewModel.refreshShizuku() },
+                            onTriggerTurboBoost = { viewModel.triggerTurboBoost() }
+                        )
+
+                        1 -> AimControlScreen(
+                            profile = profile,
+                            onToggleCrosshair = { viewModel.setCrosshairEnabled(it) },
+                            onSelectCrosshairStyle = { viewModel.setCrosshairStyle(it) },
+                            onSelectCrosshairColor = { viewModel.setCrosshairColor(it) },
+                            onChangeCrosshairSize = { viewModel.setCrosshairSize(it) },
+                            onChangeSensX = { viewModel.setSensitivityX(it) },
+                            onChangeSensY = { viewModel.setSensitivityY(it) },
+                            onSelectCurve = { viewModel.setTouchCurve(it) },
+                            onToggleTouchSampling = { viewModel.setTouchSamplingBoost(it) },
+                            onApplyTouchPreset = { x, y, curve, label ->
+                                viewModel.applyTouchPreset(x, y, curve, label)
+                            },
+                            onSelectRenderScale = { viewModel.setRenderScale(it) }
+                        )
+
+                        else -> LabRecorderScreen(
+                            telemetry = telemetry,
+                            profile = profile,
+                            recorderState = recorderState,
+                            recordedClips = recordedClips,
+                            onSelectRecordFps = { viewModel.setRecordTargetFps(it) },
+                            onChangeBitrate = { viewModel.setRecordBitrate(it) },
+                            onSelectResolution = { viewModel.setRecordResolution(it) },
+                            onToggleMicAudio = { enable ->
+                                if (enable) {
+                                    val micGranted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (micGranted) {
+                                        viewModel.setRecordMicAudio(true)
+                                    } else {
+                                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                } else {
+                                    viewModel.setRecordMicAudio(false)
+                                }
+                            },
+                            onStartRecordingClick = {
+                                ensureNotificationPermissionIfNeeded()
+                                val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                            },
+                            onStopRecordingClick = { viewModel.stopMediaProjectionRecording() }
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = actionBanner != null,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(ButtonCutShape)
+                                .background(TacticalGunmetal.copy(alpha = 0.96f))
+                                .border(1.dp, CyberCyan, ButtonCutShape)
+                                .clickable { viewModel.clearBanner() }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = actionBanner.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyberCyan,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "OK",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ThermalAmber
+                            )
                         }
                     }
                 }
@@ -390,14 +344,14 @@ private fun NashTopCommandBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(TacticalGunmetal.copy(alpha = 0.94f))
+            .background(TacticalGunmetal)
             .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            NashCrestIcon(tint = CyberCyan, accent = ThermalAmber, size = 28.dp)
+            NashCrestIcon(tint = CyberCyan, accent = ThermalAmber, size = 26.dp)
             Spacer(modifier = Modifier.width(10.dp))
             Column {
                 Text(
@@ -417,24 +371,19 @@ private fun NashTopCommandBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (isRecording) {
-                TacticalBadge(text = "REC", color = CrimsonOverdrive)
-            } else {
-                TacticalBadge(
-                    text = "$fps FPS | ${String.format(Locale.US, "%.1f", tempC)}°C",
-                    color = if (tempC >= 41f) ThermalAmber else EmeraldSync
-                )
-            }
-
+            TacticalBadge(
+                text = if (isRecording) "REC" else "$fps FPS • ${tempC.toInt()}°C",
+                color = if (isRecording) CrimsonOverdrive else if (tempC >= 41f) ThermalAmber else EmeraldSync
+            )
             Box(
                 modifier = Modifier
-                    .size(48.dp)
-                    .clip(chamferedShape(topLeftCut = 8.dp, bottomRightCut = 8.dp))
+                    .size(44.dp)
+                    .clip(BadgeCutShape)
                     .background(ElevatedCarbon)
                     .border(
                         1.dp,
                         if (soundEnabled) CyberCyan.copy(alpha = 0.5f) else TacticalGridLine,
-                        chamferedShape(topLeftCut = 8.dp, bottomRightCut = 8.dp)
+                        BadgeCutShape
                     )
                     .clickable(onClick = onToggleSound)
                     .testTag("sound_fx_toggle_button"),
@@ -453,18 +402,18 @@ private fun NashTacticalBottomBar(
     onSelectTab: (Int) -> Unit
 ) {
     val tabs = listOf(
-        Triple(0, stringResource(id = R.string.tab_dashboard), "tab_dashboard"),
-        Triple(1, stringResource(id = R.string.tab_precision), "tab_precision"),
-        Triple(2, stringResource(id = R.string.tab_recorder), "tab_recorder")
+        Triple(0, stringResource(id = R.string.tab_space), "tab_space"),
+        Triple(1, stringResource(id = R.string.tab_aim), "tab_aim"),
+        Triple(2, stringResource(id = R.string.tab_lab), "tab_lab")
     )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(TacticalGunmetal.copy(alpha = 0.96f))
+            .background(TacticalGunmetal)
             .border(width = 1.dp, color = TacticalGridLine)
             .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -475,18 +424,13 @@ private fun NashTacticalBottomBar(
                 selected -> CyberCyan
                 else -> SlateText
             }
-            val shape = chamferedShape(topLeftCut = 10.dp, bottomRightCut = 10.dp)
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .defaultMinSize(minHeight = 48.dp)
-                    .clip(shape)
-                    .background(if (selected) accent.copy(alpha = 0.16f) else ElevatedCarbon.copy(alpha = 0.65f))
-                    .border(
-                        1.dp,
-                        if (selected) accent else TacticalGridLine,
-                        shape
-                    )
+                    .clip(ButtonCutShape)
+                    .background(if (selected) accent.copy(alpha = 0.16f) else ElevatedCarbon)
+                    .border(1.dp, if (selected) accent else TacticalGridLine, ButtonCutShape)
                     .clickable { onSelectTab(index) }
                     .testTag(tag)
                     .padding(horizontal = 8.dp, vertical = 8.dp),

@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Core Game Mode, Overlay, Screen Recorder & Thermal Telemetry Permissions -->
+    <!-- Free Fire Game Space, VIP Overlay, Ping Monitor, DND & Zero-Lag Screen Recorder -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
@@ -12,16 +11,17 @@
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Scoped package queries for Game Vault & Shizuku detection -->
+    <!-- Scoped package visibility: Free Fire, Free Fire MAX & Shizuku only -->
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
+        <package android:name="com.dts.freefireth" />
+        <package android:name="com.dts.freefiremax" />
     </queries>
 
     <application
@@ -46,6 +46,14 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".QuickRecordActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Shizuku Provider for IPC authorization -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
@@ -55,7 +63,7 @@
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
-        <!-- Floating Gaming HUD Overlay Foreground Service -->
+        <!-- VIP In-Game Floating Menu & Crosshair Overlay Service -->
         <service
             android:name=".service.FloatingHudService"
             android:enabled="true"
@@ -63,10 +71,10 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Displays real-time FPS, device thermal telemetry, and quick performance boost controls over active games" />
+                android:value="Provides an in-game floating VIP menu overlay with FPS, thermal, crosshair, ping, DND, and quick boost controls over Free Fire" />
         </service>
 
-        <!-- Zero-Lag 60-90fps MediaProjection Screen Recording Service -->
+        <!-- Hardware-Accelerated MediaProjection Screen Recording Service -->
         <service
             android:name=".service.ScreenRecordService"
             android:enabled="true"

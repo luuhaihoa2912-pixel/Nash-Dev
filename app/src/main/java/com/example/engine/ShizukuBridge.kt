@@ -2,23 +2,34 @@ package com.example.engine
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import com.example.BuildConfig
 import com.example.model.DeviceBrandType
+import com.example.model.FreeFireEdition
 import com.example.model.RefreshRateMode
 import com.example.model.ShizukuAuthStatus
 import com.example.model.ShizukuState
 import com.example.shizuku.INashShizukuService
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import java.util.Locale
 
 class ShizukuBridge(private val context: Context) {
 
@@ -27,36 +38,73 @@ class ShizukuBridge(private val context: Context) {
         private const val REQUEST_CODE_SHIZUKU = 2026
     }
 
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val bindMutex = Mutex()
+
     private val _state = MutableStateFlow(ShizukuState())
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
 
+    @Volatile
     private var userService: INashShizukuService? = null
-    private var isBound = false
+
+    @Volatile
+    private var isRegistered = false
+
+    @Volatile
+    private var pendingBindDeferred: CompletableDeferred<INashShizukuService?>? = null
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
-            ComponentName(context.packageName, NashShizukuUserService::class.java.name)
+            ComponentName(appContext.packageName, NashShizukuUserService::class.java.name)
         )
             .daemon(false)
             .processNameSuffix("nash_ipc")
             .debuggable(BuildConfig.DEBUG)
-            .version(1)
+            .version(BuildConfig.VERSION_CODE.coerceAtLeast(2))
     }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             if (binder != null && binder.pingBinder()) {
-                userService = INashShizukuService.Stub.asInterface(binder)
-                isBound = true
-                _state.update {
-                    it.copy(lastCommandLog = "Shizuku IPC UserService đã kết nối sẵn sàng")
+                val svc = INashShizukuService.Stub.asInterface(binder)
+                userService = svc
+                pendingBindDeferred?.complete(svc)
+                pendingBindDeferred = null
+                scope.launch {
+                    val idOut = runCatching { svc.executeCommand("id") }.getOrDefault("")
+                    val identity = when {
+                        idOut.contains("uid=0") -> "root (uid=0)"
+                        idOut.contains("uid=2000") -> "shell (uid=2000)"
+                        idOut.isNotBlank() -> idOut.take(36)
+                        else -> "IPC OK"
+                    }
+                    _state.update {
+                        it.copy(
+                            status = ShizukuAuthStatus.AUTHORIZED,
+                            isUserServiceBound = true,
+                            shellIdentity = identity,
+                            lastCommandLog = "IPC kết nối: $identity"
+                        )
+                    }
                 }
+            } else {
+                pendingBindDeferred?.complete(null)
+                pendingBindDeferred = null
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             userService = null
-            isBound = false
+            pendingBindDeferred?.complete(null)
+            pendingBindDeferred = null
+            _state.update {
+                it.copy(
+                    isUserServiceBound = false,
+                    shellIdentity = "",
+                    lastCommandLog = "IPC UserService đã ngắt"
+                )
+            }
         }
     }
 
@@ -66,21 +114,27 @@ class ShizukuBridge(private val context: Context) {
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         userService = null
-        isBound = false
+        pendingBindDeferred?.complete(null)
+        pendingBindDeferred = null
         refreshStatus()
     }
 
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
             if (requestCode == REQUEST_CODE_SHIZUKU) {
-                if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                    bindUserServiceSafely()
-                }
                 refreshStatus()
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    scope.launch { ensureUserServiceBound() }
+                }
             }
         }
 
     fun register() {
+        if (isRegistered) {
+            refreshStatus()
+            return
+        }
+        isRegistered = true
         runCatching {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
@@ -90,37 +144,36 @@ class ShizukuBridge(private val context: Context) {
     }
 
     fun unregister() {
+        if (!isRegistered) return
+        isRegistered = false
         runCatching {
             Shizuku.removeBinderReceivedListener(binderReceivedListener)
             Shizuku.removeBinderDeadListener(binderDeadListener)
             Shizuku.removeRequestPermissionResultListener(permissionResultListener)
-            if (isBound) {
+            if (userService != null) {
                 Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
-                isBound = false
+                userService = null
             }
         }
     }
 
     fun refreshStatus() {
-        val installed = isShizukuAppInstalled()
-        if (!installed) {
-            _state.update {
-                it.copy(
-                    status = ShizukuAuthStatus.NOT_INSTALLED,
-                    versionCode = 0,
-                    lastCommandLog = "Chưa phát hiện Shizuku App — đang dùng User-Space Engine"
-                )
-            }
-            return
-        }
-
+        // Check binder first (covers both Shizuku and Sui)
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!binderAlive) {
+            userService = null
+            val installed = isShizukuAppInstalled()
             _state.update {
                 it.copy(
-                    status = ShizukuAuthStatus.SERVICE_STOPPED,
+                    status = if (installed) ShizukuAuthStatus.SERVICE_STOPPED else ShizukuAuthStatus.NOT_INSTALLED,
                     versionCode = 0,
-                    lastCommandLog = "Shizuku chưa chạy nền (Hãy bật qua Wireless Debugging)"
+                    isUserServiceBound = false,
+                    shellIdentity = "",
+                    lastCommandLog = if (installed) {
+                        "Mở app Shizuku → Bật qua Gỡ lỗi không dây"
+                    } else {
+                        "Cần cài Shizuku để kích hoạt quyền hệ thống"
+                    }
                 )
             }
             return
@@ -131,7 +184,8 @@ class ShizukuBridge(private val context: Context) {
             _state.update {
                 it.copy(
                     status = ShizukuAuthStatus.UNSUPPORTED_PRE_V11,
-                    lastCommandLog = "Cần cập nhật Shizuku v11 trở lên"
+                    isUserServiceBound = false,
+                    lastCommandLog = "Cần Shizuku v11 trở lên"
                 )
             }
             return
@@ -142,115 +196,220 @@ class ShizukuBridge(private val context: Context) {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
 
-        if (granted) {
-            bindUserServiceSafely()
+        if (!granted) {
+            userService = null
+            _state.update {
+                it.copy(
+                    status = ShizukuAuthStatus.PERMISSION_REQUIRED,
+                    versionCode = version,
+                    isUserServiceBound = false,
+                    shellIdentity = "",
+                    lastCommandLog = "Bấm Cấp Quyền để mở popup Shizuku"
+                )
+            }
+            return
+        }
+
+        val bound = userService?.asBinder()?.pingBinder() == true
+        if (bound) {
             _state.update {
                 it.copy(
                     status = ShizukuAuthStatus.AUTHORIZED,
                     versionCode = version,
-                    lastCommandLog = "Shizuku v$version đã ủy quyền — IPC sẵn sàng"
+                    isUserServiceBound = true
                 )
             }
         } else {
             _state.update {
                 it.copy(
-                    status = ShizukuAuthStatus.PERMISSION_REQUIRED,
+                    status = ShizukuAuthStatus.BINDING,
                     versionCode = version,
-                    lastCommandLog = "Nhấn Ủy Quyền để cấp phép Shizuku IPC cho NASH DEV"
+                    isUserServiceBound = false,
+                    lastCommandLog = "Đang kết nối Shizuku IPC..."
                 )
             }
+            scope.launch { ensureUserServiceBound() }
         }
     }
 
-    fun requestAuthorization() {
+    fun handlePrimaryAction() {
         refreshStatus()
-        if (_state.value.status == ShizukuAuthStatus.PERMISSION_REQUIRED) {
-            runCatching {
-                Shizuku.requestPermission(REQUEST_CODE_SHIZUKU)
-            }.onFailure { err ->
-                _state.update {
-                    it.copy(lastCommandLog = "Lỗi xin quyền Shizuku: ${err.message}")
+        when (_state.value.status) {
+            ShizukuAuthStatus.NOT_INSTALLED -> openShizukuStore()
+            ShizukuAuthStatus.SERVICE_STOPPED -> openShizukuApp()
+            ShizukuAuthStatus.PERMISSION_REQUIRED -> {
+                runCatching {
+                    Shizuku.requestPermission(REQUEST_CODE_SHIZUKU)
+                }.onFailure { err ->
+                    _state.update { it.copy(lastCommandLog = "Lỗi xin quyền: ${err.message}") }
                 }
             }
+            ShizukuAuthStatus.BINDING, ShizukuAuthStatus.AUTHORIZED -> {
+                scope.launch { testIpcConnection() }
+            }
+            ShizukuAuthStatus.UNSUPPORTED_PRE_V11 -> openShizukuStore()
         }
     }
 
-    private fun bindUserServiceSafely() {
-        if (isBound && userService != null) return
-        runCatching {
-            Shizuku.bindUserService(userServiceArgs, serviceConnection)
+    private fun openShizukuApp() {
+        val intent = appContext.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { appContext.startActivity(intent) }
+        } else {
+            openShizukuStore()
         }
+    }
+
+    private fun openShizukuStore() {
+        val marketIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("market://details?id=$SHIZUKU_PACKAGE")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val started = runCatching { appContext.startActivity(marketIntent) }.isSuccess
+        if (!started) {
+            val webIntent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://play.google.com/store/apps/details?id=$SHIZUKU_PACKAGE")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { appContext.startActivity(webIntent) }
+        }
+    }
+
+    suspend fun ensureUserServiceBound(): INashShizukuService? = withContext(Dispatchers.IO) {
+        val existing = userService
+        if (existing != null && runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
+            return@withContext existing
+        }
+
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val granted = binderAlive && runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!granted) return@withContext null
+
+        val deferred = bindMutex.withLock {
+            val current = userService
+            if (current != null && runCatching { current.asBinder().pingBinder() }.getOrDefault(false)) {
+                return@withLock null
+            }
+            val newDeferred = CompletableDeferred<INashShizukuService?>()
+            pendingBindDeferred = newDeferred
+            runCatching {
+                Shizuku.bindUserService(userServiceArgs, serviceConnection)
+            }.onFailure {
+                newDeferred.complete(null)
+                pendingBindDeferred = null
+                _state.update { st ->
+                    st.copy(
+                        status = ShizukuAuthStatus.PERMISSION_REQUIRED,
+                        isUserServiceBound = false,
+                        lastCommandLog = "Bind lỗi: ${it.message}"
+                    )
+                }
+            }
+            newDeferred
+        }
+
+        if (deferred == null) return@withContext userService
+        withTimeoutOrNull(2800L) { deferred.await() }
+    }
+
+    suspend fun testIpcConnection(): String = withContext(Dispatchers.IO) {
+        val service = ensureUserServiceBound()
+        if (service == null) {
+            refreshStatus()
+            return@withContext "Chưa kết nối được IPC"
+        }
+        val out = executeCommand("id -un && getprop ro.build.version.release")
+        _state.update { it.copy(lastCommandLog = "IPC OK: ${out.replace('\n', ' ')}") }
+        out
     }
 
     suspend fun executeCommand(command: String): String = withContext(Dispatchers.IO) {
-        val service = userService
-        if (_state.value.status != ShizukuAuthStatus.AUTHORIZED || service == null) {
-            return@withContext "FALLBACK: Chạy chế độ chuẩn (Chưa ủy quyền Shizuku)"
-        }
+        val service = ensureUserServiceBound()
+            ?: return@withContext "FALLBACK: User-Space"
         val output = runCatching { service.executeCommand(command) }
-            .getOrElse { "ERR: ${it.message}" }
-        _state.update { it.copy(lastCommandLog = "$ $command -> $output") }
+            .getOrElse {
+                userService = null
+                val retry = ensureUserServiceBound()
+                if (retry != null) {
+                    runCatching { retry.executeCommand(command) }.getOrElse { e -> "ERR: ${e.message}" }
+                } else {
+                    "ERR: ${it.message}"
+                }
+            }
+        _state.update { it.copy(lastCommandLog = "$ $command → ${output.take(48)}") }
         output
     }
 
-    suspend fun applyRefreshRateTuning(
+    suspend fun applyFreeFireProfile(
+        edition: FreeFireEdition,
         brand: DeviceBrandType,
         targetHz: Float,
-        mode: RefreshRateMode
-    ): String {
-        if (_state.value.status != ShizukuAuthStatus.AUTHORIZED) {
-            return "User-Space Sync: ${targetHz.toInt()}Hz (${mode.title})"
-        }
+        mode: RefreshRateMode,
+        renderScale: Float
+    ): Boolean = withContext(Dispatchers.IO) {
+        val service = ensureUserServiceBound() ?: return@withContext false
         val hzValue = targetHz.toInt()
         val cmds = buildList {
             add("settings put system peak_refresh_rate $hzValue.0")
             if (mode == RefreshRateMode.LOCK_60HZ) {
                 add("settings put system min_refresh_rate 60.0")
             } else {
-                add("settings put system min_refresh_rate ${hzValue}.0")
+                add("settings put system min_refresh_rate $hzValue.0")
             }
             if (brand == DeviceBrandType.SAMSUNG) {
-                val samsungMode = if (hzValue >= 90) 1 else 0
-                add("settings put secure refresh_rate_mode $samsungMode")
+                add("settings put secure refresh_rate_mode ${if (hzValue >= 90) 1 else 0}")
             } else if (brand == DeviceBrandType.VIVO) {
                 add("settings put system vivo_screen_refresh_rate_mode $hzValue")
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val gameModeStr = when (mode) {
+                    RefreshRateMode.LOCK_60HZ -> "battery"
+                    RefreshRateMode.ADAPTIVE_SMART -> "standard"
+                    RefreshRateMode.LOCK_90HZ -> "performance"
+                }
+                add("cmd game mode $gameModeStr ${edition.packageName}")
+                if (renderScale < 0.99f) {
+                    val formatted = String.format(Locale.US, "%.2f", renderScale)
+                    add("cmd game set --mode 2 --downscale $formatted ${edition.packageName}")
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val fixedPerf = mode == RefreshRateMode.LOCK_90HZ
+                add("cmd power set-fixed-performance-mode-enabled $fixedPerf")
+            }
         }
-        var lastResult = "OK"
+        var anyOk = false
         for (cmd in cmds) {
-            lastResult = executeCommand(cmd)
+            val res = runCatching { service.executeCommand(cmd) }.getOrDefault("")
+            if (!res.startsWith("ERR") && !res.startsWith("EXC")) {
+                anyOk = true
+            }
         }
-        return "Shizuku IPC -> ${hzValue}Hz ($lastResult)"
+        _state.update {
+            it.copy(lastCommandLog = "${edition.shortCode} → ${hzValue}Hz | Scale ${(renderScale * 100).toInt()}%")
+        }
+        anyOk
     }
 
-    suspend fun applyGameRenderScale(packageName: String?, scale: Float): String {
-        if (_state.value.status != ShizukuAuthStatus.AUTHORIZED) {
-            return "GFX Scale ${(scale * 100).toInt()}% (HUD Profile)"
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !packageName.isNullOrBlank()) {
-            val formatted = String.format(java.util.Locale.US, "%.2f", scale)
-            return executeCommand("cmd game set --mode 2 --downscale $formatted $packageName")
-        }
-        return executeCommand("cmd game mode performance ${packageName ?: ""}".trim())
-    }
-
-    suspend fun runDeepTrimAndBoost(): String {
-        if (_state.value.status != ShizukuAuthStatus.AUTHORIZED) {
-            return "User-Space RAM Trim"
-        }
-        return executeCommand("am kill-all")
+    suspend fun runDeepBoost(): Boolean = withContext(Dispatchers.IO) {
+        val service = ensureUserServiceBound() ?: return@withContext false
+        val res = executeCommand("am kill-all")
+        !res.startsWith("ERR") && !res.startsWith("EXC")
     }
 
     private fun isShizukuAppInstalled(): Boolean {
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
+                appContext.packageManager.getPackageInfo(
                     SHIZUKU_PACKAGE,
                     PackageManager.PackageInfoFlags.of(0)
                 )
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
+                appContext.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
             }
             true
         }.getOrDefault(false)

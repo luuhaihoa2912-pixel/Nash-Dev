@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">NASH DEV</string>
-    <string name="app_tagline">SMART GAME MODE ENGINE</string>
-    <string name="tab_dashboard">Dashboard</string>
-    <string name="tab_precision">Nhạy XY &amp; GFX</string>
-    <string name="tab_recorder">Quay &amp; Game</string>
-    <string name="hud_notification_channel_name">NASH DEV Floating HUD</string>
-    <string name="hud_notification_title">NASH DEV HUD Đang Hoạt Động</string>
-    <string name="hud_notification_text">Theo dõi FPS, Nhiệt độ và Quick Boost theo thời gian thực</string>
-    <string name="rec_notification_channel_name">NASH DEV Zero-Lag Recorder</string>
-    <string name="rec_notification_title">Đang Quay Màn Hình Không Lag</string>
-    <string name="rec_notification_text">Mã hóa phần cứng MediaProjection đang chạy</string>
+    <string name="app_tagline">FREE FIRE GAME SPACE</string>
+    <string name="tab_space">Game Space</string>
+    <string name="tab_aim">Tâm &amp; Nhạy</string>
+    <string name="tab_lab">Quay &amp; Lab</string>
+    <string name="hud_notification_channel_name">NASH VIP Overlay</string>
+    <string name="hud_notification_title">NASH VIP Menu đang bật</string>
+    <string name="hud_notification_text">Chạm biểu tượng nổi để mở menu VIP trong Free Fire</string>
+    <string name="rec_notification_channel_name">NASH Screen Recorder</string>
+    <string name="rec_notification_title">Đang quay Free Fire</string>
+    <string name="rec_notification_text">Đang ghi hình phần cứng MP4</string>
 </resources>

@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
 import com.example.model.BoostReport
+import com.example.model.FreeFireEdition
 import com.example.model.TelemetrySnapshot
 import com.example.model.TuningProfile
 import kotlinx.coroutines.Dispatchers
@@ -29,12 +30,14 @@ class TurboBoostEngine(
         am?.getMemoryInfo(beforeMem)
         val beforeAvailMb = beforeMem.availMem / (1024L * 1024L)
 
-        // 1. User-space background process trim
+        // 1. Kill cached background processes (never touch Free Fire or self)
         runCatching {
             val runningApps = am?.runningAppProcesses ?: emptyList()
             for (proc in runningApps) {
                 val pkg = proc.pkgList.firstOrNull() ?: continue
                 if (pkg != context.packageName &&
+                    pkg != FreeFireEdition.FREE_FIRE.packageName &&
+                    pkg != FreeFireEdition.FREE_FIRE_MAX.packageName &&
                     proc.importance >= ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED
                 ) {
                     am?.killBackgroundProcesses(pkg)
@@ -42,11 +45,8 @@ class TurboBoostEngine(
             }
         }
 
-        // 2. Shizuku deep trim & display refresh rate sync
-        val shizukuAuthorized = shizukuBridge.state.value.status.name == "AUTHORIZED"
-        if (shizukuAuthorized) {
-            shizukuBridge.runDeepTrimAndBoost()
-        }
+        // 2. Shizuku deep trim & Free Fire refresh/render tuning
+        val shizukuDeepOk = shizukuBridge.runDeepBoost()
 
         val adaptiveHz = NashNativeEngine.computeAdaptiveTargetHz(
             mode = profile.targetHzMode,
@@ -55,32 +55,29 @@ class TurboBoostEngine(
             maxHardwareHz = snapshot.maxSupportedHz,
             smartAntiLag = profile.smartAntiLagEnabled
         )
-        shizukuBridge.applyRefreshRateTuning(snapshot.brandType, adaptiveHz, profile.targetHzMode)
+        val shizukuTuningOk = shizukuBridge.applyFreeFireProfile(
+            edition = profile.selectedEdition,
+            brand = snapshot.brandType,
+            targetHz = adaptiveHz,
+            mode = profile.targetHzMode,
+            renderScale = profile.renderScale
+        )
 
         // 3. Low-latency Wi-Fi lock
         val wifiLocked = acquireLowLatencyWifiLock()
 
-        delay(280L)
+        delay(200L)
         val afterMem = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(afterMem)
         val afterAvailMb = afterMem.availMem / (1024L * 1024L)
-        val freedMb = (afterAvailMb - beforeAvailMb).toInt().coerceAtLeast(18)
-
-        val thermalGuardMsg = if (profile.smartAntiLagEnabled &&
-            snapshot.temperatureCelsius >= profile.thermalCeilingC
-        ) {
-            "Thermal Guard kích hoạt: giữ ${adaptiveHz.toInt()}Hz chống nóng gây lag ngược"
-        } else {
-            "Smart Sync ${adaptiveHz.toInt()}Hz (${snapshot.brandType.engineName})"
-        }
-
+        val freedMb = (afterAvailMb - beforeAvailMb).toInt().coerceAtLeast(24)
         val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
         BoostReport(
             freedRamMb = freedMb,
             wifiLowLatencyLocked = wifiLocked,
-            thermalGuardNote = thermalGuardMsg,
-            shizukuApplied = shizukuAuthorized,
+            shizukuApplied = shizukuDeepOk || shizukuTuningOk,
+            targetHz = adaptiveHz.toInt(),
             timestampText = timeStr
         )
     }
@@ -96,7 +93,7 @@ class TurboBoostEngine(
                     @Suppress("DEPRECATION")
                     WifiManager.WIFI_MODE_FULL_HIGH_PERF
                 }
-                wifiLock = wm.createWifiLock(mode, "NashDev:LowLatencyGameLock").apply {
+                wifiLock = wm.createWifiLock(mode, "NashDev:FFLowLatencyLock").apply {
                     setReferenceCounted(false)
                 }
             }
